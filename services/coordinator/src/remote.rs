@@ -310,7 +310,7 @@ async fn grant(
 ) -> Result<GrantOutput> {
     let mut tx = state.pool.begin().await?;
     let row:Option<GrantRow> = sqlx::query_as(
-        "SELECT r.permission,s.public_key,t.public_key,r.nonce FROM remote_sessions r JOIN devices s ON s.id=r.source_device_id JOIN devices t ON t.id=r.target_device_id JOIN auth_sessions a ON a.id=r.auth_session_id JOIN auth_sessions sa ON sa.id=s.credential_session_id JOIN auth_sessions ta ON ta.id=t.credential_session_id JOIN users u ON u.id=r.requester_id JOIN users tu ON tu.id=t.owner_id WHERE r.id=$1 AND r.target_device_id=$2 AND r.state='approved' AND (NOT $3 OR r.grant_until>now()) AND ($4::bigint IS NULL OR t.generation=$4) AND s.enabled AND t.enabled AND u.enabled AND tu.enabled AND a.revoked_at IS NULL AND a.refresh_expires_at>now() AND sa.revoked_at IS NULL AND sa.refresh_expires_at>now() AND ta.revoked_at IS NULL AND ta.refresh_expires_at>now() AND s.lease_until>now() AND t.lease_until>now() AND ((r.permission='files' AND t.can_files) OR (r.permission IN ('view','control') AND t.can_host)) AND (r.invitation_id IS NULL OR EXISTS(SELECT 1 FROM invitations i WHERE i.id=r.invitation_id AND i.revoked_at IS NULL)) FOR UPDATE OF r,t")
+        "SELECT r.permission,s.public_key,t.public_key,r.nonce FROM remote_sessions r JOIN devices s ON s.id=r.source_device_id JOIN devices t ON t.id=r.target_device_id JOIN auth_sessions a ON a.id=r.auth_session_id JOIN auth_sessions sa ON sa.id=s.credential_session_id JOIN auth_sessions ta ON ta.id=t.credential_session_id JOIN users u ON u.id=r.requester_id JOIN users tu ON tu.id=t.owner_id WHERE r.id=$1 AND r.target_device_id=$2 AND r.state='approved' AND (($3 AND r.grant_hash IS NOT NULL AND r.grant_until>now()) OR (NOT $3 AND r.grant_until IS NULL)) AND ($4::bigint IS NULL OR t.generation=$4) AND s.enabled AND t.enabled AND u.enabled AND tu.enabled AND a.revoked_at IS NULL AND a.refresh_expires_at>now() AND sa.revoked_at IS NULL AND sa.refresh_expires_at>now() AND ta.revoked_at IS NULL AND ta.refresh_expires_at>now() AND s.lease_until>now() AND t.lease_until>now() AND ((r.permission='files' AND t.can_files) OR (r.permission IN ('view','control') AND t.can_host)) AND (r.invitation_id IS NULL OR EXISTS(SELECT 1 FROM invitations i WHERE i.id=r.invitation_id AND i.revoked_at IS NULL)) FOR UPDATE OF r,t")
         .bind(id).bind(target).bind(require_active).bind(generation).fetch_optional(&mut *tx).await?;
     let (permission, source_key, target_key, nonce) = row.ok_or(Error::Forbidden)?;
     let grant_token = token();
@@ -346,7 +346,7 @@ pub async fn decide(
         match grant(&state, id, target, false, None).await {
             Ok(g) => Ok(Json(Some(g))),
             Err(e) => {
-                sqlx::query("UPDATE remote_sessions SET state='revoked',grant_until=NULL WHERE id=$1 AND state='approved'")
+                sqlx::query("UPDATE remote_sessions SET state='revoked',grant_until=NULL WHERE id=$1 AND state='approved' AND grant_until IS NULL")
                     .bind(id).execute(&state.pool).await?;
                 Err(e)
             }
@@ -374,13 +374,9 @@ pub async fn transport_renew(
         grant(&state, id, target, true, Some(generation)).await?,
     ))
 }
-pub async fn revoke(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-) -> Result<()> {
+async fn authorize_end(state: &AppState, headers: &HeaderMap, id: Uuid) -> Result<()> {
     let mut authorized = false;
-    if let Ok(p) = principal(&state, &headers).await {
+    if let Ok(p) = principal(state, headers).await {
         let row: Option<(Uuid,)> =
             sqlx::query_as("SELECT id FROM remote_sessions WHERE id=$1 AND requester_id=$2")
                 .bind(id)
@@ -390,7 +386,7 @@ pub async fn revoke(
         authorized = row.is_some();
     }
     if !authorized {
-        let (device, _) = device_principal(&state, &headers).await?;
+        let (device, _) = device_principal(state, headers).await?;
         let row: Option<(Uuid,)> =
             sqlx::query_as("SELECT id FROM remote_sessions WHERE id=$1 AND target_device_id=$2")
                 .bind(id)
@@ -401,8 +397,35 @@ pub async fn revoke(
     }
     if !authorized {
         return Err(Error::NotFound);
-    };
-    sqlx::query("UPDATE remote_sessions SET state='revoked',grant_until=NULL,updated_at=now() WHERE id=$1 AND state IN ('pending','approved')")
+    }
+    Ok(())
+}
+
+pub async fn transport_end(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<()> {
+    authorize_end(&state, &headers, id).await?;
+    // Keep the approval's expiry for history. Explicit revocation must still supersede it.
+    sqlx::query(
+        "UPDATE remote_sessions
+         SET grant_hash=NULL, grant_until=LEAST(grant_until, now()), updated_at=now()
+         WHERE id=$1 AND state='approved' AND (grant_hash IS NOT NULL OR grant_until IS NULL)",
+    )
+    .bind(id)
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn revoke(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<()> {
+    authorize_end(&state, &headers, id).await?;
+    sqlx::query("UPDATE remote_sessions SET state='revoked',grant_hash=NULL,grant_until=NULL,updated_at=now() WHERE id=$1 AND state IN ('pending','approved')")
         .bind(id).execute(&state.pool).await?;
     Ok(())
 }

@@ -1,7 +1,7 @@
 name: Coordinator update package
 on:
   push:
-    branches: ["codex/multi-viewer-resilience"]
+    branches: ["codex/multi-viewer-resilience", "codex/transport-end-coordinator"]
     tags: ['coordinator-multiview-*']
 permissions:
   contents: read
