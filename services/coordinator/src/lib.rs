@@ -254,6 +254,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/remote/{id}/transport-renew",
             post(remote::transport_renew),
         )
+        .route("/v1/remote/{id}/transport-end", post(remote::transport_end))
         .route("/v1/remote/{id}/revoke", post(remote::revoke))
         .route("/v1/remote/{id}/grant", get(remote::inspect_grant))
         .route(

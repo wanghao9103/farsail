@@ -49,6 +49,17 @@ async fn post(
 ) -> (StatusCode, Value) {
     call(app, "POST", path, body, user, device).await
 }
+async fn report_transport_end(app: &Router, id: &str, participant: &str) -> StatusCode {
+    post(
+        app,
+        &format!("/v1/remote/{id}/transport-end"),
+        Value::Null,
+        Some(participant),
+        None,
+    )
+    .await
+    .0
+}
 async fn transport_call(
     app: &Router,
     method: &str,
@@ -816,6 +827,99 @@ async fn postgres_identity_device_and_grant_lifecycle() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN); // Third device cannot use the grant.
+    assert_eq!(
+        report_transport_end(&app, remote_id, &alice_device_token).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        report_transport_end(&app, remote_id, &alice).await,
+        StatusCode::OK
+    );
+    let (_, ended) = call(
+        &app,
+        "GET",
+        &format!("/v1/remote/{remote_id}"),
+        Value::Null,
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(ended["state"], "expired");
+    assert!(ended["grant_expires_at"].is_string());
+    assert_eq!(
+        report_transport_end(&app, remote_id, &bob_device_token).await,
+        StatusCode::OK
+    );
+    let (_, history) = call(
+        &app,
+        "GET",
+        "/v1/remote/sessions",
+        Value::Null,
+        Some(&bob),
+        None,
+    )
+    .await;
+    assert!(history.as_array().unwrap().contains(&ended));
+    let erased: bool =
+        sqlx::query_scalar("SELECT grant_hash IS NULL FROM remote_sessions WHERE id=$1")
+            .bind(Uuid::parse_str(remote_id).unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(erased);
+    for (method, endpoint, bearer, device, generation) in [
+        (
+            "GET",
+            "grant",
+            grant_token,
+            Some(alice_device_token.as_str()),
+            second,
+        ),
+        (
+            "GET",
+            "transport-grant",
+            grant_token,
+            Some(alice_device_token.as_str()),
+            second,
+        ),
+        (
+            "POST",
+            "renew",
+            bob_device_token.as_str(),
+            None,
+            bob_generation,
+        ),
+        (
+            "POST",
+            "transport-renew",
+            bob_device_token.as_str(),
+            None,
+            bob_generation,
+        ),
+    ] {
+        let (status, _) = transport_call(
+            &app,
+            method,
+            &format!("/v1/remote/{remote_id}/{endpoint}"),
+            Value::Null,
+            bearer,
+            device,
+            generation,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{endpoint}");
+    }
+    let (status, _) = transport_call(
+        &app,
+        "GET",
+        &format!("/v1/remote/{remote_id}/peer-address"),
+        Value::Null,
+        &alice_device_token,
+        None,
+        second,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (s, _) = post(
         &app,
         &format!("/v1/remote/{remote_id}/revoke"),
@@ -825,6 +929,10 @@ async fn postgres_identity_device_and_grant_lifecycle() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        report_transport_end(&app, remote_id, &alice).await,
+        StatusCode::OK
+    );
     let (_, v) = call(
         &app,
         "GET",
@@ -835,6 +943,7 @@ async fn postgres_identity_device_and_grant_lifecycle() {
     )
     .await;
     assert_eq!(v["state"], "revoked");
+    assert!(v["grant_expires_at"].is_null());
     let (s, _) = call(
         &app,
         "GET",
@@ -898,6 +1007,36 @@ async fn postgres_identity_device_and_grant_lifecycle() {
     )
     .await;
     assert_eq!(v["state"], "expired");
+    assert_eq!(
+        report_transport_end(&app, id2, &bob_device_token).await,
+        StatusCode::OK
+    );
+    for can_host in [false, true] {
+        let (status, _) = post(
+            &app,
+            "/v1/devices/capability",
+            json!({"generation":bob_generation,"can_host":can_host}),
+            Some(&bob_device_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(
+        report_transport_end(&app, id2, &alice).await,
+        StatusCode::OK
+    );
+    let (_, stopped) = call(
+        &app,
+        "GET",
+        &format!("/v1/remote/{id2}"),
+        Value::Null,
+        Some(&alice),
+        None,
+    )
+    .await;
+    assert_eq!(stopped["state"], "revoked");
+    assert!(stopped["grant_expires_at"].is_null());
 
     let (_, invite3) = post(
         &app,
@@ -910,6 +1049,10 @@ async fn postgres_identity_device_and_grant_lifecycle() {
     let (s, request3) = post(&app,"/v1/remote/request",json!({"source_device_id":alice_device,"target_device_id":bob_device,"permission":"control","invitation_code":invite3["code"]}),Some(&alice),Some(&alice_device_token)).await;
     assert_eq!(s, StatusCode::OK);
     let id3 = request3["id"].as_str().unwrap();
+    assert_eq!(
+        report_transport_end(&app, id3, &alice).await,
+        StatusCode::OK
+    );
     let (s, _) = post(
         &app,
         &format!("/v1/remote/{id3}/decide"),
@@ -919,6 +1062,10 @@ async fn postgres_identity_device_and_grant_lifecycle() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        report_transport_end(&app, id3, &bob_device_token).await,
+        StatusCode::OK
+    );
     let (_, v) = call(
         &app,
         "GET",

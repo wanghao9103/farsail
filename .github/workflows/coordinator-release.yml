@@ -1,7 +1,7 @@
 name: Coordinator update package
 on:
   push:
-    branches: ["codex/multi-viewer-resilience", "codex/android-update-*"]
+    branches: ["codex/multi-viewer-resilience", "codex/android-update-*", "codex/transport-end-production"]
     tags: ["coordinator-multiview-*"]
     paths:
       - "services/coordinator/**"
