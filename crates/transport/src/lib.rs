@@ -682,17 +682,17 @@ impl Session {
         // iroh replaces a peer close with LocallyClosed during cleanup. Preserve
         // the bounded peer cause first, otherwise recovery loses its eligibility.
         let reason = self.end_reason();
-        self.end_reason.lock().unwrap().get_or_insert(reason);
-        self.closed.store(true, Ordering::SeqCst);
-        self.conn.close(0u32.into(), b"closed");
+        self.close_with_reason(reason);
     }
     pub fn close_with_reason(&self, reason: &'static str) {
         let mut saved = self.end_reason.lock().unwrap();
-        if saved.is_none() {
-            *saved = Some(reason);
-        }
+        let reason = *saved.get_or_insert(reason);
         self.closed.store(true, Ordering::SeqCst);
-        self.conn.close(0u32.into(), reason.as_bytes());
+        let wire_reason = match reason {
+            "session_ended" => b"closed",
+            _ => reason.as_bytes(),
+        };
+        self.conn.close(0u32.into(), wire_reason);
     }
     /// Only bounded public codes cross the UI; never transport internals or tokens.
     pub fn end_reason(&self) -> &'static str {
@@ -701,9 +701,11 @@ impl Session {
         }
         use iroh::endpoint::ConnectionError;
         match self.conn.close_reason() {
-            Some(ConnectionError::TimedOut) => "network_timeout",
+            Some(ConnectionError::TimedOut | ConnectionError::Reset) => "network_timeout",
             Some(ConnectionError::ApplicationClosed(c)) => match c.reason.as_ref() {
+                b"timeout" | b"network_timeout" => "network_timeout",
                 b"media_timeout" => "media_timeout",
+                b"stalled_peer_stream" => "stalled_peer_stream",
                 b"input_failed" => "input_failed",
                 b"input_sequence" => "input_sequence",
                 b"lease_expired" => "lease_expired",
@@ -713,6 +715,11 @@ impl Session {
                 b"stopped" => "stopped",
                 _ => "session_ended",
             },
+            None if !self.closed.load(Ordering::SeqCst)
+                && Instant::now() >= *self.deadline.read().unwrap() =>
+            {
+                "lease_expired"
+            }
             _ => "session_ended",
         }
     }
@@ -938,6 +945,7 @@ impl Session {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut renew_at = Instant::now() + LEASE_POLL * 2;
             let mut pending: Option<String> = None;
+            let mut reason = "renewal_failed";
             loop {
                 tick.tick().await;
                 if !s.is_open().await {
@@ -950,6 +958,10 @@ impl Session {
                             Err(Error::AuthorityUnavailable | Error::Timeout) => {
                                 tick.reset_after(Duration::from_millis(500));
                                 continue;
+                            }
+                            Err(Error::Denied) => {
+                                reason = "authorization_failed";
+                                break;
                             }
                             Err(_) => break,
                         }
@@ -965,6 +977,10 @@ impl Session {
                             tick.reset_after(Duration::from_millis(500));
                             continue;
                         }
+                        Err(Error::Denied) => {
+                            reason = "authorization_failed";
+                            break;
+                        }
                         Err(_) => break,
                     }
                 }
@@ -973,6 +989,7 @@ impl Session {
                         if let Ok(deadline) = c.deadline() {
                             *s.deadline.write().unwrap() = deadline;
                         } else {
+                            reason = "authorization_failed";
                             break;
                         }
                         tick.reset_after(LEASE_POLL);
@@ -982,11 +999,15 @@ impl Session {
                         // expiry watcher still closes at the last verified deadline.
                         tick.reset_after(Duration::from_millis(500));
                     }
+                    Ok(_) | Err(Error::Denied) => {
+                        reason = "authorization_failed";
+                        break;
+                    }
                     _ => break,
                 }
             }
             if s.is_open().await {
-                s.close_with_reason("renewal_failed");
+                s.close_with_reason(reason);
             }
         });
     }
@@ -1952,6 +1973,8 @@ mod tests {
         auth.revoked.store(true, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(!src.is_open().await && !dst.is_open().await);
+        assert_eq!(src.end_reason(), "authorization_failed");
+        assert_eq!(dst.end_reason(), "authorization_failed");
         assert!(matches!(
             src.send(Frame {
                 channel: Channel::Media,
@@ -1995,6 +2018,59 @@ mod tests {
         source.close().await;
         target.close().await;
     }
+    #[tokio::test]
+    async fn stalled_peer_stream_retains_its_reason_after_peer_cleanup() {
+        let (source, target, auth) = pair().await;
+        let host = tokio::spawn({
+            let target = target.clone();
+            let auth = auth.clone();
+            async move { target.accept(auth).await.unwrap() }
+        });
+        let src = source
+            .connect(target.addr(), "test-session", RemotePermission::View, auth)
+            .await
+            .unwrap();
+        let dst = host.await.unwrap();
+        src.close_with_reason("stalled_peer_stream");
+        tokio::time::timeout(Duration::from_secs(3), dst.wait_closed())
+            .await
+            .unwrap();
+        assert_eq!(dst.end_reason(), "stalled_peer_stream");
+        dst.close();
+        assert_eq!(dst.end_reason(), "stalled_peer_stream");
+        source.close().await;
+        target.close().await;
+    }
+
+    #[tokio::test]
+    async fn expired_guard_preserves_the_cause_for_both_peers() {
+        let (source, target, auth) = pair().await;
+        let (viewer, host) = tokio::join!(
+            source.connect(
+                target.addr(),
+                "test-session",
+                RemotePermission::View,
+                auth.clone()
+            ),
+            target.accept(auth.clone()),
+        );
+        let (viewer, host) = (viewer.unwrap(), host.unwrap());
+        auth.stalled.store(true, Ordering::SeqCst);
+        *viewer.deadline.write().unwrap() = Instant::now();
+        assert!(matches!(
+            viewer.guard(Channel::Media).await,
+            Err(Error::Closed)
+        ));
+        assert_eq!(viewer.end_reason(), "lease_expired");
+        tokio::time::timeout(Duration::from_secs(3), host.wait_closed())
+            .await
+            .unwrap();
+        assert_eq!(host.end_reason(), "lease_expired");
+        host.close();
+        source.close().await;
+        target.close().await;
+    }
+
     #[tokio::test]
     async fn reset_media_frame_does_not_poison_next_frame() {
         let (source, target, auth) = pair().await;
