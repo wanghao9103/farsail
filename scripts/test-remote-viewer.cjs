@@ -80,6 +80,15 @@ const fs = require("node:fs");
       delay: false,
       release: null,
     });
+    if (options.backgroundPhoneFailure || options.recoveryReason) {
+      f.platform = "android";
+      f.tabs = ["A", "B", "C", "D", "E"].map((letter) => ({
+        id: "session-" + letter,
+        instance: "phone-" + letter,
+        name: "测试手机 " + letter,
+        selected: letter === "E",
+      }));
+    }
     if (options.viewportStartup) {
       f.platform = "android";
       f.video = {
@@ -228,8 +237,9 @@ const fs = require("node:fs");
                 : null,
             };
             f.staleInput = null;
+            const closedPhone = options.recoveryReason && f.endedSession === args.id;
             return {
-              state: f.closed ? "closed" : f.path,
+              state: closedPhone || f.closed ? "closed" : f.path,
               discovery: f.discovery,
               permission: f.permission,
               platform: f.platform,
@@ -238,7 +248,9 @@ const fs = require("node:fs");
               // fixture object lets later mock requests rewrite React's past
               // status while a render/effect is still completing.
               video: { ...f.video },
-              input: reportedInput,
+              input: options.backgroundPhoneFailure && args.id === "session-A"
+                ? { generation: 1, blocked: true, message: "测试手机 A 暂停控制，直连仍在" }
+                : reportedInput,
               mouse: f.mouse,
               rtt_ms: 23,
               displays:
@@ -259,8 +271,10 @@ const fs = require("node:fs");
               error: f.closed
                 ? (f.endError ?? "会话已结束，画面与输入已停止")
                 : null,
-              reason: f.closed ? (f.endReason ?? "session_ended") : undefined,
-              retryable: f.retryable,
+              reason: closedPhone ? options.recoveryReason : f.closed
+                ? (f.endReason ?? (f.retryable ? "network_timeout" : "session_ended"))
+                : undefined,
+              retryable: Boolean(closedPhone || f.retryable),
             };
           } finally {
             f.statusInFlight--;
@@ -269,8 +283,16 @@ const fs = require("node:fs");
         if (cmd === "media_next") {
           await new Promise((r) => setTimeout(r, 150));
           if (f.closed) throw Error("closed");
+          if (f.failOneMediaRead) {
+            f.failOneMediaRead = false;
+            throw Error("temporary media read failure");
+          }
           if (f.holdNativeFirstFrame && !f.video.viewport_edge)
             return new ArrayBuffer(0);
+          if (options.recoveryReason && args.id === "recovered" && !f.recoveredFrame) {
+            f.frame(736, 414);
+            f.recoveredFrame = true;
+          }
           if (
             args.after === 0 ||
             (f.heartbeat && Date.now() - f.lastFrame >= 1000)
@@ -328,6 +350,8 @@ const fs = require("node:fs");
             if (f.hideDisplaysUntil)
               f.hideDisplaysUntil = Date.now() + (f.restoreDisplayDelay ?? 400);
             f.recovery.phase = "connected";
+            const tab = f.tabs?.find(t => t.instance === args.instance);
+            if (tab) tab.id = "recovered";
             return { id: "recovered" };
           }
           return new Promise(() => {});
@@ -361,6 +385,87 @@ const fs = require("node:fs");
     };
   };
   await page.addInitScript(installFixture);
+  for (const recoveryReason of ["lease_expired", "renewal_failed", "stalled_peer_stream"]) {
+    const recoveryPage = await browser.newPage();
+    await recoveryPage.addInitScript(installFixture, { recoveryReason });
+    await recoveryPage.goto(process.env.UI_URL || "http://127.0.0.1:1420/?viewer=test");
+    await recoveryPage.waitForFunction(() => window.fixture.calls.some(c =>
+      c.cmd === "remote_status" && c.args.id === "session-D"));
+    await recoveryPage.evaluate(() => {
+      window.fixture.reconnectSuccess = true;
+      window.fixture.endedSession = "session-D";
+    });
+    await recoveryPage.waitForFunction(() => window.fixture.calls.some(c =>
+      c.cmd === "remote_status" && c.args.id === "recovered"));
+    const result = await recoveryPage.evaluate(() => ({
+      sessions: window.fixture.tabs.map(t => [t.instance, t.id]),
+      selected: window.fixture.tabs.find(t => t.selected)?.instance,
+      requests: window.fixture.calls.filter(c => c.cmd === "viewer_reconnect").map(c => c.args),
+      opened: window.fixture.calls.some(c => c.cmd === "viewer_open"),
+    }));
+    assert.deepEqual(result.sessions, [
+      ["phone-A", "session-A"], ["phone-B", "session-B"], ["phone-C", "session-C"],
+      ["phone-D", "recovered"], ["phone-E", "session-E"],
+    ]);
+    assert.equal(result.selected, "phone-E");
+    assert.deepEqual(result.requests, [{ manual: false, instance: "phone-D" }]);
+    assert.equal(result.opened, false);
+    // Recovery already completed while D was hidden. Select it only to verify its fresh pixels.
+    await recoveryPage.keyboard.press("Control+4");
+    await recoveryPage.waitForFunction(() => {
+      const image = document.querySelector('[role="tabpanel"]:not([hidden]) img[alt="远端桌面"]');
+      return window.fixture.tabs[3].selected && window.fixture.recoveredFrame &&
+        image?.naturalWidth === 736 && image.naturalHeight === 414;
+    });
+    await recoveryPage.keyboard.press("Control+5");
+    await recoveryPage.evaluate(() => {
+      window.fixture.endedSession = "session-E";
+      window.fixture.reconnectSuccess = false;
+      window.fixture.reconnectFailure = "原会话已撤销，已停止重新申请";
+    });
+    await recoveryPage.getByRole("alertdialog").getByText("原会话已撤销，已停止重新申请", { exact: true }).first().waitFor();
+    await recoveryPage.waitForTimeout(1600);
+    assert.deepEqual(await recoveryPage.evaluate(() => window.fixture.calls
+      .filter(c => c.cmd === "viewer_reconnect").map(c => c.args.instance)), ["phone-D", "phone-E"]);
+    assert.equal(await recoveryPage.getByRole("button", { name: "重新尝试连接" }).count(), 0);
+    await recoveryPage.close();
+  }
+  if (process.env.UI_ONLY_LEASE_EXPIRY === "1") {
+    await browser.close();
+    console.log("PASS lease expiry, renewal failure and stalled stream: fourth tab automatically restored, fresh pixels, five stable slots, no retry after revocation");
+    return;
+  }
+  const isolated = await browser.newPage();
+  await isolated.addInitScript(installFixture, { backgroundPhoneFailure: true });
+  await isolated.goto(process.env.UI_URL || "http://127.0.0.1:1420/?viewer=test");
+  await isolated.waitForFunction(() => window.fixture.calls.some(c =>
+    c.cmd === "remote_status" && c.args.id === "session-A"));
+  const current = isolated.getByRole("tabpanel");
+  const beforeFailure = await isolated.evaluate(() => {
+    window.fixture.failOneMediaRead = true;
+    return window.fixture.lastFrame;
+  });
+  await isolated.waitForFunction((before) =>
+    !window.fixture.failOneMediaRead && window.fixture.lastFrame > before,
+    beforeFailure);
+  assert.equal(await current.getByText("连接已结束", { exact: true }).count(), 0);
+  await current.getByRole("button", { name: "旋转画面" }).click({ timeout: 5000 });
+  await current.getByRole("tab", { name: "测试手机 B", exact: true }).click({ timeout: 5000 });
+  await isolated.waitForFunction(() => window.fixture.tabs[1].selected);
+  await isolated.keyboard.press("Control+1");
+  const failure = current.getByRole("alertdialog");
+  await failure.waitFor();
+  await isolated.keyboard.press("Control+5");
+  await isolated.waitForFunction(() => window.fixture.tabs[4].selected);
+  await current.getByRole("button", { name: "旋转画面" }).click({ timeout: 5000 });
+  assert.equal(await isolated.locator("dialog:modal").count(), 0);
+  assert.equal(await isolated.evaluate(() => window.fixture.tabs.length), 5);
+  await isolated.close();
+  if (process.env.UI_ONLY_BACKGROUND_DIALOG === "1") {
+    await browser.close();
+    console.log("PASS five phones: hidden failure, manual tab click, shortcut and rotation");
+    return;
+  }
   if (process.env.UI_ONLY_VIEWPORT === "1") {
     await testAdaptiveViewports();
     await browser.close();
@@ -1831,10 +1936,38 @@ const fs = require("node:fs");
     1,
     "a new capture failure after successful manual recovery needs another explicit click",
   );
+  await load();
+  await page.evaluate(() => {
+    window.fixture.closed = true;
+    window.fixture.endReason = "renewal_failed";
+    window.fixture.endError = "上次连接的授权未能续期。";
+    window.fixture.reconnectSuccess = true;
+  });
+  const renewalDialog = page.getByRole("alertdialog", { name: "远程授权未能续期", exact: true });
+  await renewalDialog.getByRole("button", { name: "重新申请连接" }).waitFor();
+  assert.equal(await page.evaluate(() => window.fixture.calls.some(c => c.cmd === "viewer_reconnect")), false);
+  await renewalDialog.getByRole("button", { name: "重新申请连接" }).click();
+  await page.getByAltText("远端桌面").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.fixture.calls
+    .filter(c => c.cmd === "viewer_reconnect").map(c => c.args.manual)), [true]);
+  await load();
+  await page.evaluate(() => {
+    window.fixture.closed = true;
+    window.fixture.retryable = true;
+    window.fixture.endReason = "session_ended";
+    window.fixture.endError = "对方已结束连接或授权失效，画面与输入已停止";
+    window.fixture.reconnectSuccess = true;
+  });
+  const endedDialog = page.getByRole("alertdialog", { name: "原远程连接已结束", exact: true });
+  await endedDialog.getByRole("button", { name: "重新申请连接" }).waitFor();
+  assert.equal(await page.evaluate(() => window.fixture.calls.some(c => c.cmd === "viewer_reconnect")), false);
+  await endedDialog.getByRole("button", { name: "重新申请连接" }).click();
+  await page.getByAltText("远端桌面").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.fixture.calls
+    .filter(c => c.cmd === "viewer_reconnect").map(c => c.args.manual)), [true]);
   for (const reason of [
     "authorization_failed",
-    "lease_expired",
-    "renewal_failed",
+    "revoked",
     "input_failed",
     "stopped",
   ]) {
@@ -1849,6 +1982,7 @@ const fs = require("node:fs");
       0,
       reason,
     );
+    assert.equal(await page.getByRole("button", { name: "重新申请连接", exact: true }).count(), 0, reason);
     assert.equal(
       await page.evaluate(
         () =>
@@ -3445,7 +3579,8 @@ const fs = require("node:fs");
   );
   assert.deepEqual(errors, []);
   async function testAdaptiveViewports() {
-    // Four independent Android windows negotiate only their own pixel budgets.
+    // Android retains the source detail up to the transport limit; desktop
+    // sources negotiate against the size of their own independent windows.
     // A congested native-size first frame must not be required to negotiate a
     // smaller stream. Metadata is already authenticated and carries geometry.
     const startup = await browser.newPage({
@@ -3483,7 +3618,7 @@ const fs = require("node:fs");
     );
     await startup.close();
     const windows = [];
-    for (const width of [640, 720, 800, 960]) {
+    for (const [width, platform] of [[640, "desktop"], [720, "android"], [800, "android"], [960, "desktop"]]) {
       const p = await browser.newPage({ viewport: { width, height: 440 } });
       p.on("pageerror", (e) => errors.push(e.message));
       await p.addInitScript(installFixture);
@@ -3491,11 +3626,11 @@ const fs = require("node:fs");
       await p.getByAltText("远端桌面").waitFor();
       await p.waitForFunction(() => window.fixture.video.generation > 0);
       await p.waitForTimeout(300);
-      await p.evaluate(() => {
-        window.fixture.platform = "android";
+      await p.evaluate((platform) => {
+        window.fixture.platform = platform;
         window.fixture.video.max_profile = 2;
         window.fixture.video.viewport_supported = true;
-      });
+      }, platform);
       await p.waitForFunction(() => window.fixture.video.viewport_edge >= 320);
       windows.push(p);
     }
@@ -3506,6 +3641,8 @@ const fs = require("node:fs");
       edges[0] < edges[3],
       "each independent window uses its own viewport size",
     );
+    assert.deepEqual(edges.slice(1, 3), [2560, 2560],
+      "small Android viewer windows keep the 3840px fixture source up to the 2560px transport limit");
     await windows[0].setViewportSize({ width: 1800, height: 1000 });
     await windows[0].waitForFunction(
       (previous) => window.fixture.video.viewport_edge > previous,

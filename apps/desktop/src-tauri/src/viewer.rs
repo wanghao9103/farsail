@@ -15,6 +15,19 @@ use tauri::Manager;
 
 const MAX_RECOVERY_ATTEMPTS: u32 = 3;
 
+fn recovery_authorization_ended(error: &farsail_client::Error) -> bool {
+    use farsail_client::Error;
+    match error {
+        Error::Http(401 | 403 | 404 | 410, _) | Error::SignedOut | Error::Unbound => true,
+        Error::Invalid(message) => message == &farsail_transport::Error::Denied.to_string(),
+        _ => false,
+    }
+}
+
+fn recovery_read_can_retry(error: &farsail_client::Error) -> bool {
+    matches!(error, farsail_client::Error::Network(_) | farsail_client::Error::Http(408 | 429 | 500..=599, _))
+}
+
 fn next_window_instance() -> String {
     static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
     NEXT_INSTANCE
@@ -56,6 +69,7 @@ pub struct Binding {
     pub id: Mutex<String>,
     instance: String,
     opened: AtomicBool,
+    coordinator: String,
     source: String,
     target: String,
     permission: RemotePermission,
@@ -84,16 +98,41 @@ impl Binding {
             && !self.cancelled.load(Ordering::SeqCst)
     }
 
-    fn arm_manual_capture_retry(&self, status: &Value) {
+    fn arm_manual_retry(&self, status: &Value) {
         if !self.cancelled.load(Ordering::SeqCst)
             && status["id"].as_str() == Some(self.id.lock().unwrap().as_str())
             && status["state"] == "closed"
-            && status["reason"] == "capture_failed"
+            && matches!(
+                status["reason"].as_str(),
+                Some("capture_failed" | "renewal_failed" | "session_ended")
+            )
         {
-            // Only a deliberate click can use this eligibility. It never makes
-            // capture failure automatically retryable or reuses the old grant.
+            // Explicit user action starts a new coordinator request for this binding.
             self.recovery_allowed.store(true, Ordering::SeqCst);
         }
+    }
+
+    fn matches_request(&self, id: &str, row: &Value, user: &Value) -> bool {
+        user["id"].is_string()
+            && row["requester_id"] == user["id"]
+            && row["id"].as_str() == Some(id)
+            && row["source_device_id"].as_str() == Some(&self.source)
+            && row["target_device_id"].as_str() == Some(&self.target)
+            && row["permission"].as_str() == Some(self.permission.as_str())
+    }
+    fn permits_fresh_request(&self, old: &str, row: &Value, user: &Value) -> bool {
+        self.matches_request(old, row, user)
+            && row["grant_expires_at"].is_string()
+            && matches!(row["state"].as_str(), Some("approved" | "expired"))
+    }
+    fn recheck_prior_grant(status: &Value) -> bool {
+        matches!(status["reason"].as_str(),
+            Some("lease_expired" | "renewal_failed" | "stalled_peer_stream" | "session_ended"))
+    }
+    fn same_client(&self, state: &Value) -> bool {
+        state["signedIn"] == true
+            && state["deviceId"].as_str() == Some(self.source.as_str())
+            && state["server"].as_str() == Some(self.coordinator.as_str())
     }
 
     fn begin_recovery(&self, manual: bool, retryable: bool) -> Result<(), String> {
@@ -113,6 +152,34 @@ impl Binding {
             retry_at: None,
         };
         Ok(())
+    }
+    fn begin_automatic_recovery(&self, status: &Value) -> Result<(), String> {
+        if Self::recheck_prior_grant(status)
+            && matches!(self.progress.lock().unwrap().phase, RecoveryPhase::Failed | RecoveryPhase::Cancelled)
+        {
+            return Err("上次重新申请已结束，请从设备列表重新连接".into());
+        }
+        let retryable = status["retryable"] == true
+            && matches!(
+                status["reason"].as_str(),
+                Some("network_timeout" | "media_timeout" | "lease_expired" | "renewal_failed" | "stalled_peer_stream")
+            );
+        self.begin_recovery(false, retryable)
+    }
+    fn begin_manual_recovery(&self, status: Result<&Value, &String>) -> Result<(), String> {
+        if status.is_ok_and(|status| {
+            status["state"] == "closed"
+                && matches!(
+                    status["reason"].as_str(),
+                    Some("stopped" | "revoked" | "authorization_failed" | "input_failed" | "input_sequence" | "invalid_media_ack")
+                )
+        }) {
+            return Err("原连接已主动结束或授权已失效，请从设备列表发起新连接".into());
+        }
+        if !self.recovery_allowed.load(Ordering::SeqCst) {
+            self.arm_manual_retry(status.map_err(Clone::clone)?);
+        }
+        self.begin_recovery(true, false)
     }
     fn update_progress(
         &self,
@@ -777,6 +844,7 @@ pub async fn viewer_open(
         id: Mutex::new(id.clone()),
         instance: next_window_instance(),
         opened: AtomicBool::new(false),
+        coordinator: state["server"].as_str().ok_or("协调服务地址不可用")?.into(),
         source: row["source_device_id"]
             .as_str()
             .ok_or("source missing")?
@@ -913,6 +981,7 @@ pub fn smoke_setup(app: &tauri::AppHandle) -> tauri::Result<()> {
         id: Mutex::new(id.into()),
         instance: next_window_instance(),
         opened: AtomicBool::new(false),
+        coordinator: "synthetic".into(),
         source: "synthetic".into(),
         target: "synthetic".into(),
         permission: RemotePermission::View,
@@ -950,6 +1019,7 @@ pub fn smoke_setup(app: &tauri::AppHandle) -> tauri::Result<()> {
             id: Mutex::new(id.clone()),
             instance: next_window_instance(),
             opened: AtomicBool::new(true),
+            coordinator: "synthetic".into(),
             source: "synthetic".into(),
             target: "synthetic".into(),
             permission: RemotePermission::View,
@@ -987,6 +1057,7 @@ pub fn smoke_setup(app: &tauri::AppHandle) -> tauri::Result<()> {
             id: Mutex::new("00000000-0000-0000-0000-000000000004".into()),
             instance: next_window_instance(),
             opened: AtomicBool::new(true),
+            coordinator: "synthetic".into(),
             source: "synthetic".into(),
             target: "synthetic".into(),
             permission: RemotePermission::View,
@@ -1093,6 +1164,11 @@ pub fn ipc_viewer_state(window: tauri::WebviewWindow) -> Result<Value, String> {
 pub fn cancel(app: &tauri::AppHandle, label: &str) -> Vec<String> {
     let windows = app.state::<Windows>();
     let mut map = windows.0.lock().unwrap();
+    let ids = cancel_host_tabs(&mut map, label);
+    windows.1.lock().unwrap().remove(label);
+    ids
+}
+fn cancel_host_tabs(map: &mut HashMap<String, Arc<Binding>>, label: &str) -> Vec<String> {
     let mut ids = Vec::new();
     map.retain(|_, b| {
         if b.host() != label {
@@ -1102,7 +1178,6 @@ pub fn cancel(app: &tauri::AppHandle, label: &str) -> Vec<String> {
         ids.push(b.id.lock().unwrap().clone());
         false
     });
-    windows.1.lock().unwrap().remove(label);
     ids
 }
 pub fn cancel_all(app: &tauri::AppHandle) {
@@ -1111,12 +1186,40 @@ pub fn cancel_all(app: &tauri::AppHandle) {
         b.cancel_recovery();
     }
 }
-pub fn cancel_session(app: &tauri::AppHandle, id: &str) {
-    let bindings = app.state::<Windows>();
-    for (label, binding) in bindings.0.lock().unwrap().iter() {
-        if label == &format!("viewer-{id}") || *binding.id.lock().unwrap() == id {
-            binding.cancel_recovery();
+pub fn cancel_session(window: &tauri::WebviewWindow, id: &str) -> Result<(), String> {
+    let bindings = window.state::<Windows>();
+    let map = bindings.0.lock().unwrap();
+    cancel_current_session(&map, window.label(), id)
+}
+
+fn cancel_current_session(
+    map: &HashMap<String, Arc<Binding>>,
+    caller: &str,
+    id: &str,
+) -> Result<(), String> {
+    for binding in map.values() {
+        if caller != "main" && binding.host() != caller {
+            continue;
         }
+        // Keep the current ID locked through cancellation. The map key is
+        // the original window name and can still contain an old session ID.
+        let current = binding.id.lock().unwrap();
+        if current.as_str() == id {
+            if caller != "main"
+                && (binding.cancelled.load(Ordering::SeqCst)
+                    || binding.retrying.load(Ordering::SeqCst))
+            {
+                return Err("当前会话已结束或正在恢复".into());
+            }
+            binding.cancel_recovery();
+            return Ok(());
+        }
+    }
+    // The main window also stops incoming transports without viewer tabs.
+    if caller == "main" {
+        Ok(())
+    } else {
+        Err("此窗口无权操作该会话".into())
     }
 }
 #[tauri::command]
@@ -1143,23 +1246,51 @@ pub async fn viewer_reconnect(
     let old = binding.id.lock().unwrap().clone();
     let mut exhausted = false;
     let result = async {
+        let status = remote.status(&old).await;
+        // When a prior retry outlives the local status cache, the coordinator
+        // still has to verify the original session before issuing another request.
+        let verify_prior_grant = status.as_ref().map_or(true, Binding::recheck_prior_grant);
         if manual.unwrap_or(false) {
-            if !binding.recovery_allowed.load(Ordering::SeqCst) {
-                let status = remote.status(&old).await?;
-                binding.arm_manual_capture_retry(&status);
-            }
-            binding.begin_recovery(true, false)?;
+            binding.begin_manual_recovery(status.as_ref())?;
         } else {
-            let status = remote.status(&old).await?;
-            binding.begin_recovery(false, status["retryable"] == true)?;
+            let status = status?;
+            binding.begin_automatic_recovery(&status)?;
         }
-        for _ in 0..MAX_RECOVERY_ATTEMPTS {
+        remote.trace_recovery(&old, 0, "start", if manual.unwrap_or(false) { "manual" } else { "automatic" });
+        for attempt in 1..=MAX_RECOVERY_ATTEMPTS {
             let Some(delay) = binding.next_attempt(Instant::now()) else { break; };
             tokio::time::sleep(delay).await;
             if binding.cancelled.load(Ordering::SeqCst) { return Err("重连已取消".into()); }
             let state = client.public_state().await;
-            if state["deviceId"].as_str() != Some(&binding.source) || state["signedIn"] != true { return Err("登录或设备身份已改变".into()); }
+            if !binding.same_client(&state) { return Err("登录、设备或协调服务已改变，请从设备列表重新连接".into()); }
+            let verified_owner = if verify_prior_grant {
+                let row = match client.call("remote_status", json!({"id":old})).await {
+                    Ok(row) => row,
+                    Err(e) if recovery_read_can_retry(&e) => {
+                        remote.trace_recovery(&old, attempt, "prior_status", "temporarily_unavailable");
+                        continue;
+                    }
+                    Err(_) => {
+                        remote.trace_recovery(&old, attempt, "prior_status", "unavailable");
+                        return Err("无法核对原会话授权，已停止重新申请".into());
+                    }
+                };
+                let user = match client.call("me", Value::Null).await {
+                    Ok(user) => user,
+                    Err(e) if recovery_read_can_retry(&e) => continue,
+                    Err(_) => return Err("无法核对原登录账号，已停止重新申请".into()),
+                };
+                if !binding.permits_fresh_request(&old, &row, &user) {
+                    remote.trace_recovery(&old, attempt, "prior_status", match row["state"].as_str() {
+                        Some("revoked") => "revoked", Some("denied") => "denied", _ => "unverified"
+                    });
+                    return Err("原会话已撤销或设备身份已改变，已停止重新申请".into());
+                }
+                if binding.cancelled.load(Ordering::SeqCst) { return Err("重连已取消".into()); }
+                Some(user)
+            } else { None };
             binding.set_phase(RecoveryPhase::Requesting);
+            remote.trace_recovery(&old, attempt, "request", "sending");
             // Fresh coordinator decision; no grant or approval from the old session is reused.
             let request = match client.call("request", json!({"source_device_id":binding.source,"target_device_id":binding.target,"permission":binding.permission})).await {
                 Ok(r) => r,
@@ -1167,6 +1298,7 @@ pub async fn viewer_reconnect(
                 Err(_) => return Err("目标设备已停止共享、授权不可用或身份已失效；请手动重新连接".into()),
             };
             let id = request["id"].as_str().ok_or("invalid request")?.to_owned();
+            remote.trace_recovery(&id, attempt, "request", "awaiting_approval");
             *binding.id.lock().unwrap() = id.clone();
             binding.set_phase(RecoveryPhase::AwaitingApproval);
             let mut connected = false;
@@ -1176,16 +1308,49 @@ pub async fn viewer_reconnect(
                 match client.call("remote_status", json!({"id":id})).await {
                     Ok(r) if r["state"] == "approved" => {
                         if binding.cancelled.load(Ordering::SeqCst) { break; }
+                        if let Some(owner) = &verified_owner {
+                            let state = client.public_state().await;
+                            if !binding.same_client(&state) || !binding.matches_request(&id, &r, owner) {
+                                remote.trace_recovery(&id, attempt, "approval", "identity_changed");
+                                binding.cancel_recovery();
+                                break;
+                            }
+                            // The decision and issuance of its grant are separate coordinator writes.
+                            if r.get("grant_expires_at").is_some_and(Value::is_null) { continue; }
+                            if !binding.permits_fresh_request(&id, &r, owner) {
+                                binding.cancel_recovery();
+                                break;
+                            }
+                        }
                         binding.set_phase(RecoveryPhase::Connecting);
+                        remote.trace_recovery(&id, attempt, "approval", "approved");
                         connected = tokio::select! {
                             biased;
                             _ = binding.wait_cancelled() => false,
-                            result = client.connect_transport(&id, binding.permission) => result.is_ok(),
+                            result = client.connect_transport(&id, binding.permission) => match result {
+                                Ok(_) => true,
+                                Err(error) => {
+                                    if recovery_authorization_ended(&error) {
+                                        remote.trace_recovery(&id, attempt, "transport", "authorization_ended");
+                                        binding.cancel_recovery();
+                                    } else {
+                                        remote.trace_recovery(&id, attempt, "transport", "unavailable");
+                                    }
+                                    false
+                                }
+                            },
                         };
                         break;
                     }
                     Ok(r) if r["state"] != "pending" => {
+                        remote.trace_recovery(&id, attempt, "approval", match r["state"].as_str() {
+                            Some("denied") => "denied", Some("revoked") => "revoked", Some("expired") => "expired", _ => "unverified"
+                        });
                         // Explicit refusal/revocation/expiry ends this recovery cycle.
+                        binding.cancel_recovery();
+                        break;
+                    }
+                    Err(error) if recovery_authorization_ended(&error) => {
                         binding.cancel_recovery();
                         break;
                     }
@@ -1193,16 +1358,24 @@ pub async fn viewer_reconnect(
                 }
             }
             if connected && !binding.cancelled.load(Ordering::SeqCst) {
+                remote.trace_recovery(&id, attempt, "transport", "connected");
                 return Ok(json!({"id":id}));
             }
             remote.stop(&id).await;
             let _ = client.call("revoke_remote", json!({"id":id})).await;
             if binding.cancelled.load(Ordering::SeqCst) { return Err("重连已取消或授权已结束".into()); }
+            if verify_prior_grant {
+                *binding.id.lock().unwrap() = old.clone();
+            }
         }
         exhausted = binding.attempts.load(Ordering::SeqCst) == MAX_RECOVERY_ATTEMPTS;
         Err("自动重连未成功，请检查网络并重新发起连接".into())
     }.await;
     binding.finish_recovery(result.is_ok(), exhausted);
+    if result.is_err() {
+        remote.trace_recovery(&old, binding.attempts.load(Ordering::SeqCst), "end",
+            if binding.cancelled.load(Ordering::SeqCst) { "cancelled" } else if exhausted { "attempts_exhausted" } else { "stopped" });
+    }
     result
 }
 
@@ -1236,6 +1409,7 @@ mod tests {
             id: Mutex::new("synthetic".into()),
             instance: next_window_instance(),
             opened: AtomicBool::new(true),
+            coordinator: "original".into(),
             source: "source".into(),
             target: "target".into(),
             permission: RemotePermission::Control,
@@ -1246,6 +1420,47 @@ mod tests {
             progress: Mutex::new(RecoveryProgress::default()),
         }
     }
+    #[test]
+    fn transport_close_isolates_five_phone_tabs_and_rejects_stale_session_ids() {
+        let tabs: Vec<_> = (1..=5)
+            .map(|n| {
+                let tab = Arc::new(binding());
+                *tab.id.lock().unwrap() = format!("phone-{n}");
+                tab
+            })
+            .collect();
+        let mut map: HashMap<_, _> = tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| (format!("viewer-phone-{}", index + 1), tab.clone()))
+            .collect();
+
+        assert!(cancel_current_session(&map, "viewer-foreign", "phone-2").is_err());
+        tabs[4].retrying.store(true, Ordering::SeqCst);
+        assert!(cancel_current_session(&map, "viewer-a", "phone-5").is_err());
+        *tabs[4].id.lock().unwrap() = "phone-5-new".into();
+        tabs[4].retrying.store(false, Ordering::SeqCst);
+        assert!(cancel_current_session(&map, "viewer-a", "phone-5").is_err());
+        cancel_current_session(&map, "main", "phone-5").unwrap();
+        assert!(tabs.iter().all(|tab| !tab.cancelled.load(Ordering::SeqCst)));
+
+        cancel_current_session(&map, "viewer-a", "phone-2").unwrap();
+        for (index, tab) in tabs.iter().enumerate() {
+            assert_eq!(tab.cancelled.load(Ordering::SeqCst), index == 1);
+        }
+        assert!(scoped_binding(&map, "viewer-a", "phone-5-new").is_ok());
+
+        let other = Arc::new(binding());
+        *other.host.lock().unwrap() = "viewer-b".into();
+        map.insert("viewer-b".into(), other.clone());
+        let mut closed = cancel_host_tabs(&mut map, "viewer-a");
+        closed.sort();
+        assert_eq!(closed, ["phone-1", "phone-2", "phone-3", "phone-4", "phone-5-new"]);
+        assert!(tabs.iter().all(|tab| tab.cancelled.load(Ordering::SeqCst)));
+        assert_eq!(map.len(), 1);
+        assert!(!other.cancelled.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn concurrent_windows_keep_session_scope_and_recovery_independent() {
         let a = Arc::new(binding());
@@ -1435,33 +1650,36 @@ mod tests {
         assert!(binding.begin_recovery(false, true).is_err());
     }
     #[test]
-    fn only_current_closed_capture_failure_arms_a_manual_fresh_cycle() {
+    fn only_current_closed_manual_retry_reasons_arm_a_fresh_cycle() {
         for reason in [
             "authorization_failed",
+            "revoked",
             "lease_expired",
-            "renewal_failed",
             "input_failed",
             "stopped",
-            "session_ended",
             "network_timeout",
         ] {
             let binding = binding();
-            binding.arm_manual_capture_retry(
+            binding.arm_manual_retry(
                 &json!({"id":"synthetic","state":"closed","reason":reason}),
             );
             assert!(binding.begin_recovery(true, false).is_err(), "{reason}");
         }
         for status in [
             json!({"id":"other","state":"closed","reason":"capture_failed"}),
+            json!({"id":"other","state":"closed","reason":"session_ended"}),
+            json!({"id":"other","state":"closed","reason":"lease_expired"}),
+            json!({"id":"synthetic","state":"direct","reason":"lease_expired"}),
             json!({"id":"synthetic","state":"direct","reason":"capture_failed"}),
+            json!({"id":"synthetic","state":"direct","reason":"session_ended"}),
             json!({"state":"closed","reason":"capture_failed"}),
         ] {
             let binding = binding();
-            binding.arm_manual_capture_retry(&status);
+            binding.arm_manual_retry(&status);
             assert!(binding.begin_recovery(true, false).is_err());
         }
         let binding = binding();
-        binding.arm_manual_capture_retry(
+        binding.arm_manual_retry(
             &json!({"id":"synthetic","state":"closed","reason":"capture_failed"}),
         );
         assert!(
@@ -1477,6 +1695,137 @@ mod tests {
         );
     }
     #[test]
+    fn renewal_failure_rechecks_original_grant_and_keeps_manual_retry() {
+        let automatic = binding();
+        let mut ended = json!({"id":"synthetic","state":"closed","reason":"renewal_failed","retryable":false});
+        assert!(Binding::recheck_prior_grant(&ended));
+        assert!(automatic.begin_automatic_recovery(&ended).is_err());
+        ended["retryable"] = json!(true);
+        automatic.begin_automatic_recovery(&ended).unwrap();
+        let owner = json!({"id":"owner"});
+        let mut prior = json!({"id":"synthetic","requester_id":"owner","source_device_id":"source",
+            "target_device_id":"target","permission":"control","grant_expires_at":"deadline","state":"approved"});
+        assert!(automatic.permits_fresh_request("synthetic", &prior, &owner));
+        for value in ["revoked", "rejected"] {
+            prior["state"] = json!(value);
+            assert!(!automatic.permits_fresh_request("synthetic", &prior, &owner));
+        }
+        prior["state"] = json!("approved");
+        assert!(!automatic.permits_fresh_request("synthetic", &prior, &json!({"id":"different"})));
+        prior["target_device_id"] = json!("different");
+        assert!(!automatic.permits_fresh_request("synthetic", &prior, &owner));
+        automatic.finish_recovery(false, false);
+        assert!(automatic.begin_automatic_recovery(&ended).is_err());
+
+        let manual = binding();
+        manual.begin_manual_recovery(Ok(&ended)).unwrap();
+        manual.cancel_recovery();
+        assert!(manual.begin_manual_recovery(Ok(&ended)).is_err());
+    }
+    #[test]
+    fn generic_end_requires_an_explicit_request_and_a_rechecked_original_grant() {
+        let binding = binding();
+        let ended = json!({"id":"synthetic","state":"closed","reason":"session_ended","retryable":true});
+        assert!(binding.begin_automatic_recovery(&ended).is_err());
+        assert!(binding.begin_recovery(true, false).is_err());
+        assert!(Binding::recheck_prior_grant(&ended));
+        binding.begin_manual_recovery(Ok(&ended)).unwrap();
+        let user = json!({"id":"owner"});
+        let mut prior = json!({"id":"synthetic","requester_id":"owner","source_device_id":"source",
+            "target_device_id":"target","permission":"control","grant_expires_at":"recorded","state":"approved"});
+        assert!(binding.permits_fresh_request("synthetic", &prior, &user));
+        prior["state"] = json!("revoked");
+        assert!(!binding.permits_fresh_request("synthetic", &prior, &user));
+        binding.cancel_recovery();
+        assert!(binding.begin_manual_recovery(Ok(&ended)).is_err());
+    }
+    #[test]
+    fn known_terminal_reasons_override_a_previous_retry_cycle() {
+        for reason in ["stopped", "revoked", "authorization_failed", "input_failed", "input_sequence", "invalid_media_ack"] {
+            let binding = binding();
+            binding.begin_recovery(false, true).unwrap();
+            binding.finish_recovery(false, true);
+            let terminal = json!({"id":"synthetic","state":"closed","reason":reason,"retryable":true});
+            assert!(binding.begin_automatic_recovery(&terminal).is_err(), "{reason}");
+            assert!(binding.begin_manual_recovery(Ok(&terminal)).is_err(), "{reason}");
+        }
+    }
+    #[test]
+    fn expired_transport_checks_prior_grant_identity_and_honors_revocation_and_refusal() {
+        let binding = binding();
+        let user = json!({"id":"owner"});
+        let row = json!({"id":"old", "requester_id":"owner", "source_device_id":"source",
+            "target_device_id":"target", "permission":"control", "grant_expires_at":"prior deadline",
+            "state":"expired"});
+        assert!(binding.permits_fresh_request("old", &row, &user));
+        for (field, value) in [
+            ("state",json!("revoked")), ("state",json!("rejected")), ("state",json!("pending")),
+            ("requester_id",json!("another user")), ("source_device_id",json!("another computer")),
+            ("target_device_id",json!("another phone")), ("permission",json!("view")),
+            ("grant_expires_at",Value::Null), ("id",json!("another session")),
+        ] {
+            let mut other = row.clone();
+            other[field] = value;
+            assert!(!binding.permits_fresh_request("old", &other, &user), "{field}");
+        }
+        let ended = json!({"reason":"lease_expired","retryable":true});
+        binding.begin_automatic_recovery(&ended).unwrap();
+        binding.finish_recovery(false, false);
+        assert!(binding.begin_automatic_recovery(&ended).is_err());
+        assert!(binding.begin_recovery(true, false).is_err());
+        assert!(recovery_authorization_ended(&farsail_client::Error::Http(403, String::new())));
+        assert!(recovery_authorization_ended(&farsail_client::Error::Invalid(
+            farsail_transport::Error::Denied.to_string()
+        )));
+        assert!(!recovery_authorization_ended(&farsail_client::Error::Http(503, String::new())));
+    }
+    #[test]
+    fn recovery_waits_for_the_new_grant_before_connecting() {
+        let binding = binding();
+        let user = json!({"id":"owner"});
+        let mut row = json!({"id":"new", "requester_id":"owner", "source_device_id":"source",
+            "target_device_id":"target", "permission":"control", "state":"approved",
+            "grant_expires_at":null});
+        assert!(binding.matches_request("new", &row, &user));
+        assert!(!binding.permits_fresh_request("new", &row, &user));
+        row["grant_expires_at"] = json!("issued");
+        assert!(binding.permits_fresh_request("new", &row, &user));
+        row["target_device_id"] = json!("other");
+        assert!(!binding.matches_request("new", &row, &user));
+        for code in [408, 429, 500, 503] {
+            assert!(recovery_read_can_retry(&farsail_client::Error::Http(code, String::new())));
+        }
+        for code in [401, 403, 404, 410] {
+            assert!(!recovery_read_can_retry(&farsail_client::Error::Http(code, String::new())));
+        }
+    }
+    #[test]
+    fn stalled_stream_requires_same_coordinator_and_prior_approval_then_a_new_grant() {
+        let binding = binding();
+        let client = json!({"server":"original", "deviceId":"source", "signedIn":true});
+        assert!(binding.same_client(&client));
+        for (key, value) in [("server",json!("other")), ("deviceId",json!("different")), ("signedIn",json!(false))] {
+            let mut other = client.clone();
+            other[key] = value;
+            assert!(!binding.same_client(&other));
+        }
+        let ended = json!({"reason":"stalled_peer_stream","retryable":true});
+        assert!(Binding::recheck_prior_grant(&ended));
+        assert!(!Binding::recheck_prior_grant(&json!({"reason":"stopped"})));
+        let owner = json!({"id":"same-owner"});
+        let mut row = json!({"id":"old","requester_id":"same-owner","source_device_id":"source",
+            "target_device_id":"target","permission":"control","grant_expires_at":"recorded","state":"approved"});
+        assert!(binding.permits_fresh_request("old", &row, &owner));
+        assert!(!binding.permits_fresh_request("new", &row, &owner));
+        row["id"] = json!("new");
+        assert!(binding.permits_fresh_request("new", &row, &owner));
+        row["state"] = json!("rejected");
+        assert!(!binding.permits_fresh_request("new", &row, &owner));
+        binding.begin_automatic_recovery(&ended).unwrap();
+        binding.finish_recovery(false, false);
+        assert!(binding.begin_automatic_recovery(&ended).is_err());
+    }
+    #[test]
     fn stopping_overrides_capture_manual_retry_before_or_after_arming() {
         let capture = json!({"id":"synthetic","state":"closed","reason":"capture_failed"});
         for cancel_first in [false, true] {
@@ -1484,7 +1833,7 @@ mod tests {
             if cancel_first {
                 binding.cancel_recovery();
             }
-            binding.arm_manual_capture_retry(&capture);
+            binding.arm_manual_retry(&capture);
             binding.cancel_recovery();
             assert!(binding.begin_recovery(true, false).is_err());
             assert_eq!(

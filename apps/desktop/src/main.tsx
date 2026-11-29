@@ -14,7 +14,12 @@ import {
 import { FilesPanel } from "./files";
 import { ViewerSessionMenu, type ViewerTab } from "./viewer-session-menu";
 import { ViewerTabStrip } from "./viewer-tab-strip";
-import { ViewerTabsController } from "./viewer-tabs-policy";
+import {
+  automaticViewerRecovery,
+  manualViewerRecovery,
+  type ManualViewerRecoveryReason,
+  ViewerTabsController,
+} from "./viewer-tabs-policy";
 import { PageActions } from "./page-actions";
 import "./style.css";
 import "./desktop-theme.css";
@@ -2946,6 +2951,12 @@ function Requests({
     </div>
   );
 }
+const viewerManualRecoveryTitles: Record<ManualViewerRecoveryReason, string> = {
+  capture_failed: "屏幕采集已中断",
+  renewal_failed: "远程授权未能续期",
+  session_ended: "原远程连接已结束",
+};
+
 type RemoteStatus = {
   platform?: "android" | "desktop";
   files?: {
@@ -3233,6 +3244,7 @@ function ViewerWorkspace({ initialId }: { initialId: string }) {
             initialId={tab.id}
             instance={tab.instance === "initial" ? undefined : tab.instance}
             active={tab.selected}
+            multiTab={tabs.length > 1}
             tabStrip={tab.selected ? strip : null}
             sessionSwitcher={
               tab.selected ? (
@@ -3261,6 +3273,7 @@ function ViewerWindow({
   initialId,
   instance,
   active,
+  multiTab,
   tabStrip,
   sessionSwitcher,
   fullscreen,
@@ -3270,6 +3283,7 @@ function ViewerWindow({
   initialId: string;
   instance?: string;
   active: boolean;
+  multiTab: boolean;
   tabStrip: React.ReactNode;
   sessionSwitcher: React.ReactNode;
   fullscreen: boolean;
@@ -3318,6 +3332,7 @@ function ViewerWindow({
       id={id}
       instance={instance}
       active={active}
+      multiTab={multiTab}
       tabStrip={tabStrip}
       sessionSwitcher={sessionSwitcher}
       fullscreen={fullscreen}
@@ -3341,6 +3356,7 @@ function Viewer({
   id,
   instance,
   active,
+  multiTab,
   tabStrip,
   sessionSwitcher,
   fullscreen,
@@ -3359,6 +3375,7 @@ function Viewer({
   id: string;
   instance?: string;
   active: boolean;
+  multiTab: boolean;
   tabStrip: React.ReactNode;
   sessionSwitcher: React.ReactNode;
   fullscreen: boolean;
@@ -3422,7 +3439,8 @@ function Viewer({
   const [fileNote, setFileNote] = useState("");
   const [reconnecting, setReconnecting] = useState(false);
   const [reconnectFailed, setReconnectFailed] = useState(false);
-  const [captureManualRetry, setCaptureManualRetry] = useState(false);
+  const [manualRetryReason, setManualRetryReason] = useState<ManualViewerRecoveryReason | null>(null);
+  const manualRetryLabel = manualRetryReason === "capture_failed" ? "重试连接" : "重新申请连接";
   const reconnectInFlight = useRef(false);
   const [recoveryStatus, setRecoveryStatus] = useState<RecoveryStatus | null>(
     null,
@@ -3486,6 +3504,7 @@ function Viewer({
   const [profileWanted, setProfileWanted] = useState<number | null>(null);
   const [profilePending, setProfilePending] = useState<number | null>(null);
   const [autoQuality, setAutoQuality] = useState(true);
+  const qualityRepair = useRef<{ key: string; at: number } | null>(null);
   const [viewportEdge, setViewportEdge] = useState(0);
   const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
   // Display-only and owned by this viewer, so other phones/windows are unaffected.
@@ -3654,6 +3673,7 @@ function Viewer({
     )
       return;
     const edge = Math.min(viewportEdge, sourceEdge);
+    const android = status.platform === "android";
     if (status.video.viewport_supported) {
       // Negotiate from authenticated display metadata, before a potentially
       // congested native-size first JPEG. Input still waits for a shown frame.
@@ -3662,17 +3682,28 @@ function Viewer({
       // size. Quantization avoids restarting capture on every resize pixel.
       const targetEdge = Math.max(
         320,
-        Math.min(2560, sourceEdge, Math.ceil((edge * 1.1) / 64) * 64),
+        Math.min(
+          2560,
+          sourceEdge,
+          android ? sourceEdge : Math.ceil((edge * 1.1) / 64) * 64,
+        ),
       );
-      if (status.video.viewport_edge !== targetEdge)
+      const renderedEdge = picture ? Math.max(picture.width, picture.height) : 0;
+      const repairKey = `${id}:${targetEdge}`;
+      const tooSmall = android && renderedEdge > 0 && renderedEdge < targetEdge * 0.75;
+      const lastRepair = qualityRepair.current;
+      const retry = tooSmall && (lastRepair?.key !== repairKey || Date.now() - lastRepair.at >= 15000);
+      if (status.video.viewport_edge !== targetEdge || retry) {
+        qualityRepair.current = { key: repairKey, at: Date.now() };
         requestViewport(targetEdge);
+      }
       return;
     }
     if (displayBusy || !picture) return;
-    const target = Math.min(
-      edge <= 1280 ? 0 : edge <= 1920 ? 1 : edge <= 2560 ? 2 : 3,
-      status.video.max_profile ?? 1,
-    );
+    const maximum = status.video.max_profile ?? 1;
+    const target = android
+      ? maximum
+      : Math.min(edge <= 1280 ? 0 : edge <= 1920 ? 1 : edge <= 2560 ? 2 : 3, maximum);
     if (status.video.profile !== target) requestProfile(target);
   }, [
     autoQuality,
@@ -3680,8 +3711,12 @@ function Viewer({
     displayBusy,
     displaySnapshot.stage,
     picture?.display,
+    picture?.width,
+    picture?.height,
+    id,
     viewportEdge,
     sourceEdge,
+    status?.platform,
     status?.video?.supported,
     status?.video?.profile,
     status?.video?.max_profile,
@@ -3868,7 +3903,7 @@ function Viewer({
     }
   }, [active]);
   useEffect(() => {
-    if (!active || status?.platform !== "android" || !picture) return;
+    if (!active || multiTab || status?.platform !== "android" || !picture) return;
     const landscape =
       phoneTurns % 2
         ? picture.height > picture.width
@@ -3876,7 +3911,7 @@ function Viewer({
     if (phoneWindowConfigured.current === landscape) return;
     phoneWindowConfigured.current = landscape;
     windowAction("phone_layout", { landscape, automatic: true });
-  }, [active, status?.platform, picture?.width, picture?.height, phoneTurns]);
+  }, [active, multiTab, status?.platform, picture?.width, picture?.height, phoneTurns]);
   const recoverMouse = () => {
     generation.current++;
     clearPointer();
@@ -3904,7 +3939,7 @@ function Viewer({
     if (!lease.active || reconnectInFlight.current) return;
     reconnectInFlight.current = true;
     onRecoveryStart();
-    setCaptureManualRetry(false);
+    setManualRetryReason(null);
     setReconnectFailed(false);
     setRecoveryStatus(null);
     minimumRecoveryCycle.current = recoveryCycle.current + 1;
@@ -4004,7 +4039,7 @@ function Viewer({
     const gate = displayGate.current;
     const list = status?.displays ?? [];
     currentDisplays.current = list;
-    const ticket = gate.resolve(list);
+    const ticket = gate.resolve(list, status?.platform === "android");
     if (ticket) requestDisplay(gate, ticket);
     else {
       if (
@@ -4016,7 +4051,7 @@ function Viewer({
       }
       setDisplaySnapshot(gate.snapshot());
     }
-  }, [status?.displays, id]);
+  }, [status?.displays, status?.platform, id]);
   useEffect(() => {
     if (
       !active ||
@@ -4064,15 +4099,14 @@ function Viewer({
       setFps(0);
       frameTimes.current = [];
       setProblem(s?.error || (error ? errorText(error) : "连接已结束"));
-      const captureFailure =
-        s?.state === "closed" && s.reason === "capture_failed";
-      setCaptureManualRetry(captureFailure);
-      if (s?.retryable && !captureFailure) {
+      setManualRetryReason(manualViewerRecovery(s));
+      if (automaticViewerRecovery(s)) {
         beginReconnect(false);
       }
     };
     let statusInFlight = false;
     let lastStatusPoll = -Infinity;
+    let missingStatusCount = 0;
     const pollStatus = () => {
       if (statusInFlight) return;
       if (!activeRef.current && performance.now() - lastStatusPoll < 5000)
@@ -4082,6 +4116,7 @@ function Viewer({
       void readStatus()
         .then((s) => {
           if (live) {
+            missingStatusCount = 0;
             if (
               s.state !== "closed" &&
               s.input &&
@@ -4105,7 +4140,18 @@ function Viewer({
           }
         })
         .catch((e) => {
-          finish(undefined, e);
+          if (!live || terminal) return;
+          generation.current++;
+          controlRef.current = false;
+          clearPointer();
+          setStatus(null);
+          // The reader can race a restored binding. Only a persistent, explicit
+          // "not active" result establishes that this session no longer exists.
+          if (errorText(e).includes("remote session not active")) {
+            if (++missingStatusCount >= 3) finish(undefined, e);
+          } else {
+            missingStatusCount = 0;
+          }
         })
         .finally(() => {
           statusInFlight = false;
@@ -4247,15 +4293,12 @@ function Viewer({
             flushSync(() => setPicture(nextPicture));
           }
           if (old) URL.revokeObjectURL(old);
-        } catch (e) {
-          if (live && !terminal) {
-            try {
-              finish(await readStatus());
-            } catch {
-              finish(undefined, e);
-            }
-          }
-          break;
+        } catch {
+          if (!live || terminal) break;
+          // A failed media read does not establish that the remote session
+          // ended. Let status polling handle a confirmed close and its reason.
+          pollStatus();
+          await new Promise((resolve) => window.setTimeout(resolve, 250));
         }
       }
     };
@@ -4770,7 +4813,7 @@ function Viewer({
           </div>
         )}
         <FailureDialog
-          error={!reconnecting ? problem : ""}
+          error={active && !reconnecting ? problem : ""}
           message={
             /transport timeout/i.test(problem)
               ? "当前操作未能发送到远程电脑。你可以稍后重试。"
@@ -4778,11 +4821,11 @@ function Viewer({
           }
           onDismiss={() => setProblem("")}
           action={
-            captureManualRetry
+            manualRetryReason
               ? {
-                  title: "屏幕采集已中断",
+                  title: viewerManualRecoveryTitles[manualRetryReason],
                   retry: reconnect,
-                  retryLabel: "重试连接",
+                  retryLabel: manualRetryLabel,
                 }
               : reconnectFailed
                 ? {
@@ -4797,6 +4840,7 @@ function Viewer({
         />
         <FailureDialog
           error={
+            active &&
             inputBlocked &&
             !ended &&
             !displayBusy &&
@@ -4816,6 +4860,7 @@ function Viewer({
         />
         <FailureDialog
           error={
+            active &&
             mouseFailure !== null &&
             mouseFailure !== dismissedMouse &&
             !ended &&
@@ -4969,9 +5014,9 @@ function Viewer({
                   重新尝试连接
                 </button>
               )}
-              {captureManualRetry && !reconnecting && (
+              {manualRetryReason && !reconnecting && (
                 <button className="primary" onClick={reconnect}>
-                  重试连接
+                  {manualRetryLabel}
                 </button>
               )}
             </div>

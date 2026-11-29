@@ -29,6 +29,19 @@ impl DeliveryQuality {
             ..Self::default()
         }
     }
+
+    /// Return whether the cached JPEG needs re-encoding at the quality floor.
+    pub fn reduce_on_stall(&mut self, now: Instant) -> bool {
+        self.healthy = None;
+        self.overlap_allowed = false;
+        if self.value == 80 {
+            return false;
+        }
+        self.value = 80;
+        self.changed = now;
+        true
+    }
+
     pub fn observe(&mut self, ack_ms: u64, send_ms: u64, rtt_ms: u64, now: Instant) {
         let base = self.base_rtt.map_or(rtt_ms, |base| base.min(rtt_ms));
         self.base_rtt = Some(base);
@@ -387,6 +400,22 @@ mod tests {
             "avoid reacting to one briefly healthy interval"
         );
         quality.observe(35, 5, 20, start + Duration::from_secs(9));
+        assert_eq!(quality.value, 81);
+    }
+
+    #[test]
+    fn stall_applies_floor_once_and_discards_earlier_healthy_time() {
+        let mut quality = DeliveryQuality::with_rtt(Some(20));
+        let start = quality.changed;
+        quality.observe(40, 5, 20, start);
+        assert!(quality.overlap_allowed);
+        assert!(quality.reduce_on_stall(start + Duration::from_secs(6)));
+        assert!(!quality.overlap_allowed);
+        assert!(!quality.reduce_on_stall(start + Duration::from_secs(7)));
+        quality.observe(40, 5, 20, start + Duration::from_secs(8));
+        quality.observe(40, 5, 20, start + Duration::from_secs(12));
+        assert_eq!(quality.value, 80);
+        quality.observe(40, 5, 20, start + Duration::from_secs(13));
         assert_eq!(quality.value, 81);
     }
 

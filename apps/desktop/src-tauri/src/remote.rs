@@ -257,9 +257,10 @@ fn ended_message(reason: &str) -> &'static str {
     match reason {
         "media_timeout" => "画面传输连续超时，正在等待重新授权连接",
         "network_timeout" => "网络连接中断，正在等待重新授权连接",
-        "lease_expired" => "授权租约到期，已停止画面和输入；请检查协调服务连接",
+        "stalled_peer_stream" => "画面请求持续超时且连接已中断，正在向原设备重新申请连接。",
+        "lease_expired" => "原连接授权已到期，正在核对原设备并重新申请连接。",
         "authorization_failed" => "授权检查失败或已被撤销，会话已安全结束",
-        "renewal_failed" => "授权续期失败，会话已安全结束；请检查双方到协调服务的连接",
+        "renewal_failed" => "原连接授权未能续期，正在核对原授权并重新申请连接。",
         "input_failed" => "被控端无法执行输入；请检查窗口权限、UAC 或桌面切换",
         "input_sequence" => "输入消息缺失或顺序异常，会话已安全结束",
         "capture_failed" => "被控端屏幕采集中断，请重试连接",
@@ -268,9 +269,83 @@ fn ended_message(reason: &str) -> &'static str {
     }
 }
 fn retryable_end(reason: &str) -> bool {
-    matches!(reason, "network_timeout" | "media_timeout")
+    matches!(reason,
+        "network_timeout" | "media_timeout" | "lease_expired" | "renewal_failed" | "stalled_peer_stream")
 }
 
+#[derive(Default)]
+struct StreamStall {
+    frame_ms: u64,
+    requested_since_ms: Option<u64>,
+    last_request_ms: u64,
+    last_evidence_ms: u64,
+    first_demand_ms: Option<u64>,
+    latest_demand_ms: Option<u64>,
+    slow_path_since_ms: Option<u64>,
+    last_sample_ms: u64,
+}
+
+impl StreamStall {
+    fn observe(&mut self, now: u64, last_frame: u64, requested: bool, rtt_ms: Option<u64>) -> bool {
+        if self.frame_ms != last_frame {
+            *self = Self { frame_ms: last_frame, ..Self::default() };
+        }
+        // Hidden tabs request a frame in bursts. A pause between requests is
+        // expected; it cannot erase the fact that the same frame was returned
+        // across two distinct requests. A fresh frame clears all evidence.
+        if now.saturating_sub(self.last_sample_ms) > 8_000 {
+            self.slow_path_since_ms = None;
+            self.first_demand_ms = None;
+            self.latest_demand_ms = None;
+        }
+        self.last_sample_ms = now;
+        if requested && last_frame != 0 {
+            self.first_demand_ms.get_or_insert(now);
+            self.latest_demand_ms = Some(now);
+        }
+        if rtt_ms.is_some_and(|rtt| rtt >= 1_000) {
+            self.slow_path_since_ms.get_or_insert(now);
+        } else {
+            self.slow_path_since_ms = None;
+        }
+        if !requested || last_frame == 0 || !rtt_ms.is_some_and(|rtt| rtt >= 2_000) {
+            self.requested_since_ms = None;
+            return false;
+        }
+        if now.saturating_sub(self.last_request_ms) > 8_000 {
+            self.requested_since_ms = None;
+        }
+        self.last_request_ms = now;
+        let since = *self.requested_since_ms.get_or_insert(now);
+        if now.saturating_sub(since) >= 8_000 && now.saturating_sub(last_frame) >= 20_000 {
+            self.last_evidence_ms = now;
+            return true;
+        }
+        false
+    }
+
+    fn stalled(&self, now: u64, last_frame: u64) -> bool {
+        let evidence = self.last_evidence_ms;
+        self.frame_ms == last_frame && last_frame != 0 && evidence > last_frame
+            && now >= evidence && now - evidence <= 15_000 && now - last_frame >= 20_000
+    }
+
+    fn close_reason(&self, raw: &'static str, legacy_peer_close: bool, now: u64, last_frame: u64) -> &'static str {
+        // Only use the shorter, intermittent-demand signal after an actual
+        // generic peer close. It must never tear down a still-open connection.
+        let interrupted = self.frame_ms == last_frame && last_frame != 0
+            && now.saturating_sub(last_frame) >= 12_000
+            && now.saturating_sub(self.last_sample_ms) <= 6_000
+            && self.slow_path_since_ms.is_some_and(|t| self.last_sample_ms.saturating_sub(t) >= 4_000)
+            && self.first_demand_ms.zip(self.latest_demand_ms).is_some_and(|(first, latest)|
+                latest.saturating_sub(first) >= 8_000 && now.saturating_sub(latest) <= 6_000);
+        if raw == "session_ended" && legacy_peer_close && (self.stalled(now, last_frame) || interrupted) {
+            "stalled_peer_stream"
+        } else {
+            raw
+        }
+    }
+}
 /// Independent QUIC streams can arrive out of order. Retain at most 32 small
 /// commands for 2 seconds; never apply a later keyup before its keydown.
 #[derive(Default)]
@@ -299,6 +374,12 @@ impl InputOrder {
     }
 }
 
+#[derive(Default)]
+struct ViewerDemand {
+    generation: u64,
+    visible: bool,
+}
+
 struct Live {
     session: Session,
     host: bool,
@@ -323,7 +404,7 @@ struct Live {
     error: Arc<StdMutex<Option<String>>>,
     frame: watch::Receiver<Option<Vec<u8>>>,
     send_sequence: AtomicU64,
-    send_lock: Mutex<()>,
+    send_lock: Arc<Mutex<()>>,
     send_permits: Semaphore,
     auto_resume_sending: AtomicBool,
     file_supported: AtomicBool,
@@ -335,14 +416,41 @@ struct Live {
     received_frames: AtomicU64,
     delivered_frames: AtomicU64,
     video_demand: watch::Sender<StreamDemand>,
+    viewer_demand: StdMutex<ViewerDemand>,
     demand_supported: AtomicBool,
     received_bytes: AtomicU64,
     last_frame_ms: AtomicU64,
     last_trace_ms: AtomicU64,
+    stream_stall: StdMutex<StreamStall>,
 }
 impl Live {
+    fn closed_status(&self) -> Value {
+        let reason = self.stream_stall.lock().unwrap().close_reason(
+            self.session.end_reason(), self.session.is_legacy_generic_close(), trace_time_ms(),
+            self.last_frame_ms.load(Ordering::Relaxed),
+        );
+        let error = self.error.lock().unwrap().clone().unwrap_or_else(|| ended_message(reason).into());
+        json!({"id":self.session.id(),"state":"closed","rtt_ms":null,"permission":self.session.permission(),
+            "sharing":self.host,"verification_code":self.session.verification_code().ok(),
+            "displays":*self.displays.lock().unwrap(),"error":error,"reason":reason,"retryable":retryable_end(reason)})
+    }
+
     fn active(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    fn publish_viewer_demand(&self, demand: &ViewerDemand) {
+        let active = demand.visible;
+        self.video_demand.send_if_modified(|current| {
+            if current.active == active {
+                return false;
+            }
+            *current = StreamDemand {
+                generation: current.generation + 1,
+                active,
+            };
+            true
+        });
     }
 }
 
@@ -528,6 +636,10 @@ impl RemoteRuntime {
     pub fn enable_diagnostics(&self, path: std::path::PathBuf) {
         self.trace.start(path);
     }
+    pub(crate) fn trace_recovery(&self, id: &str, attempt: u32, stage: &str, outcome: &str) {
+        self.trace.record(json!({"at_ms":trace_time_ms(), "event":"viewer_recovery",
+            "session":id,"attempt":attempt,"stage":stage,"outcome":outcome}));
+    }
     fn trace_session(&self, live: &Live, event: &str, detail: Option<&str>) {
         let now = trace_time_ms();
         let (path, rtt) = live.session.path();
@@ -539,7 +651,8 @@ impl RemoteRuntime {
             "frame_width":live.frame_width.load(Ordering::Relaxed),"frame_height":live.frame_height.load(Ordering::Relaxed),"frame_bytes":live.frame_bytes.load(Ordering::Relaxed),
             "received_frames":live.received_frames.load(Ordering::Relaxed),"delivered_frames":live.delivered_frames.load(Ordering::Relaxed),
             "received_bytes":live.received_bytes.load(Ordering::Relaxed),"frame_age_ms":if last==0 {None}else{Some(now.saturating_sub(last))},
-            "display_count":live.displays.lock().unwrap().len(),"error":live.error.lock().unwrap().as_ref().map(|s|s.chars().take(512).collect::<String>()),"reason":if live.session.is_open_now(){None}else{Some(live.session.end_reason())}}));
+            "display_count":live.displays.lock().unwrap().len(),"error":live.error.lock().unwrap().as_ref().map(|s|s.chars().take(512).collect::<String>()),"reason":if live.session.is_open_now(){None}else{Some(live.session.end_reason())},
+            "legacy_peer_close":if event=="closed"{Some(live.session.is_legacy_generic_close())}else{None}}));
     }
 
     async fn attach(self: &Arc<Self>, session: Session, host: bool) {
@@ -606,7 +719,7 @@ impl RemoteRuntime {
             error: Arc::new(StdMutex::new(None)),
             frame: rx,
             send_sequence: AtomicU64::new(0),
-            send_lock: Mutex::new(()),
+            send_lock: Arc::new(Mutex::new(())),
             send_permits: Semaphore::new(32),
             auto_resume_sending: AtomicBool::new(false),
             file_supported: AtomicBool::new(false),
@@ -618,10 +731,15 @@ impl RemoteRuntime {
             received_frames: AtomicU64::new(0),
             delivered_frames: AtomicU64::new(0),
             video_demand: watch::channel(StreamDemand::default()).0,
+            viewer_demand: StdMutex::new(ViewerDemand {
+                visible: true,
+                ..ViewerDemand::default()
+            }),
             demand_supported: AtomicBool::new(false),
             received_bytes: AtomicU64::new(0),
             last_frame_ms: AtomicU64::new(0),
             last_trace_ms: AtomicU64::new(0),
+            stream_stall: StdMutex::default(),
         });
         sessions.insert(session.id().into(), live.clone());
         drop(sessions);
@@ -647,22 +765,16 @@ impl RemoteRuntime {
             if let Err(e) = live.input.lock().unwrap().release_all() {
                 *live.error.lock().unwrap() = Some(format!("input cleanup incomplete: {e}"));
             }
-            let code = live.session.end_reason();
-            owner.trace_session(&live, "closed", Some(code));
+            let status = live.closed_status();
+            owner.trace_session(&live, "closed", status["reason"].as_str());
             live.session.close();
-            let reason = live
-                .error
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| ended_message(code).into());
             let mut finished = owner.finished.lock().await;
             if finished.len() >= 32
                 && let Some(old) = finished.keys().next().cloned()
             {
                 finished.remove(&old);
             }
-            finished.insert(live.session.id().into(),json!({"id":live.session.id(),"state":"closed","rtt_ms":null,"permission":live.session.permission(),"sharing":live.host,"verification_code":live.session.verification_code().ok(),"displays":*live.displays.lock().unwrap(),"error":reason,"reason":code,"retryable":retryable_end(code)}));
+            finished.insert(live.session.id().into(), status);
             drop(finished);
             let mut sessions = owner.sessions.lock().await;
             if sessions
@@ -1270,6 +1382,98 @@ impl RemoteRuntime {
         }
     }
 
+    async fn drive_viewer_demand(&self, live: &Live) {
+        let mut demand = live.video_demand.subscribe();
+        let mut frames = live.frame.clone();
+        let mut generation = 0u64;
+        let mut sent_active = None;
+        let mut probed_frame = None;
+        loop {
+            if !live.active() || !live.session.is_open_now() {
+                break;
+            }
+            let requested = *demand.borrow_and_update();
+            if sent_active != Some(requested.active) {
+                generation += 1;
+                let next = StreamDemand {
+                    generation,
+                    active: requested.active,
+                };
+                match live
+                    .session
+                    .send(Frame {
+                        channel: Channel::Media,
+                        bytes: next.packet(),
+                    })
+                    .await
+                {
+                    Ok(()) => sent_active = Some(requested.active),
+                    Err(farsail_transport::Error::Timeout) => {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !requested.active {
+                if demand.changed().await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            let _ = frames.borrow_and_update();
+            let last_frame = live.last_frame_ms.load(Ordering::Relaxed);
+            // Once per stalled frame. A fresh frame or a new request wakes us
+            // without repeatedly toggling a genuinely silent or paused peer.
+            if probed_frame == Some(last_frame) {
+                tokio::select! {
+                    changed = frames.changed() => if changed.is_err() { break },
+                    changed = demand.changed() => if changed.is_err() { break },
+                }
+                continue;
+            }
+            tokio::select! {
+                changed = demand.changed() => { if changed.is_err() { break } continue; }
+                _ = tokio::time::sleep(Duration::from_secs(6)) => (),
+            }
+            if !live.peer_android.load(Ordering::Relaxed)
+                || live.last_frame_ms.load(Ordering::Relaxed) != last_frame
+                || *demand.borrow() != requested
+                || !live.viewer_demand.lock().unwrap().visible
+                || !live.active()
+                || !live.session.is_open_now()
+            {
+                continue;
+            }
+            // Some Android hosts close the whole connection after 15 s without
+            // a JPEG ACK. A brief pause lets their sender discard stale frames.
+            // Only the normal send path below can resume, using current demand.
+            self.trace_session(live, "video_recovery_probe", Some("no_new_frame"));
+            probed_frame = Some(last_frame);
+            generation += 1;
+            let pause = StreamDemand {
+                generation,
+                active: false,
+            };
+            match live
+                .session
+                .send(Frame {
+                    channel: Channel::Media,
+                    bytes: pause.packet(),
+                })
+                .await
+            {
+                Ok(()) | Err(farsail_transport::Error::Timeout) => sent_active = Some(false),
+                Err(_) => break,
+            }
+            tokio::select! {
+                _ = live.session.wait_closed() => break,
+                changed = demand.changed() => if changed.is_err() { break },
+                _ = tokio::time::sleep(Duration::from_millis(450)) => (),
+            }
+        }
+    }
+
     async fn run_viewer(self: &Arc<Self>, live: Arc<Live>, sender: watch::Sender<Option<Vec<u8>>>) {
         let mut last_sequence = 0;
         let mut demand_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -1336,36 +1540,9 @@ impl RemoteRuntime {
             if frame.bytes == b"FSW0" {
                 if !live.demand_supported.swap(true, Ordering::SeqCst) {
                     let live = live.clone();
+                    let owner = self.clone();
                     demand_task = Some(tokio::spawn(async move {
-                        let mut demand = live.video_demand.subscribe();
-                        loop {
-                            let next = *demand.borrow_and_update();
-                            match live
-                                .session
-                                .send(Frame {
-                                    channel: Channel::Media,
-                                    bytes: next.packet(),
-                                })
-                                .await
-                            {
-                                Ok(()) => (),
-                                Err(farsail_transport::Error::Timeout) => {
-                                    // A congested stream must not permanently lose
-                                    // the resume request. Retry the latest bounded
-                                    // packet on this same authorized connection.
-                                    tokio::time::sleep(Duration::from_millis(500)).await;
-                                    if !live.alive.load(Ordering::SeqCst) {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                Err(_) => break,
-                            }
-                            if demand.changed().await.is_err() || !live.alive.load(Ordering::SeqCst)
-                            {
-                                break;
-                            }
-                        }
+                        owner.drive_viewer_demand(&live).await;
                     }));
                 }
             } else if frame.bytes.len() == 5
@@ -1413,10 +1590,12 @@ impl RemoteRuntime {
                 live.received_frames.fetch_add(1, Ordering::Relaxed);
                 live.received_bytes
                     .fetch_add(frame.bytes.len() as u64, Ordering::Relaxed);
-                live.last_frame_ms.store(trace_time_ms(), Ordering::Relaxed);
                 if image.meta.sequence > last_sequence {
                     last_sequence = image.meta.sequence;
-                    sender.send_replace(Some(frame.bytes));
+                    sender.send_modify(|value| {
+                        *value = Some(frame.bytes);
+                        live.last_frame_ms.store(trace_time_ms(), Ordering::Relaxed);
+                    });
                 }
                 let mut ack = b"FSA1".to_vec();
                 ack.extend_from_slice(&last_sequence.to_be_bytes());
@@ -1428,15 +1607,21 @@ impl RemoteRuntime {
                     })
                     .await;
                 if let Err(error) = acknowledged {
+                    let timed_out = matches!(error, farsail_transport::Error::Timeout);
                     self.trace_session(
                         &live,
                         "ack_failed",
-                        Some(if matches!(error, farsail_transport::Error::Timeout) {
+                        Some(if timed_out {
                             "timeout"
                         } else {
                             "transport_error"
                         }),
                     );
+                    if timed_out && live.session.is_open_now() {
+                        // Keep receiving so the next valid frame can acknowledge
+                        // the latest cumulative sequence on this same session.
+                        continue;
+                    }
                     break;
                 }
             }
@@ -1451,8 +1636,12 @@ impl RemoteRuntime {
         if let Some(live) = live
             && !live.host
         {
-            live.video_demand
-                .send_if_modified(|current| current.advance(StreamDemand { generation, active }));
+            let mut demand = live.viewer_demand.lock().unwrap();
+            if generation > demand.generation {
+                demand.generation = generation;
+                demand.visible = active;
+                live.publish_viewer_demand(&demand);
+            }
         }
     }
 
@@ -1518,11 +1707,15 @@ impl RemoteRuntime {
             .map_err(|_| "正在传输文件，请稍候。")?;
         self.check_file_control(id).await?;
         let prepared = live.clipboard_serial.fetch_add(1, Ordering::SeqCst) + 1;
+        let after = {
+            let _guard = live.send_lock.lock().await;
+            live.send_sequence.load(Ordering::SeqCst)
+        };
         self.clipboard_exchange(
             &live,
             ClipboardPacket::Prepare {
                 serial: prepared,
-                after: live.send_sequence.load(Ordering::SeqCst),
+                after,
             },
         )
         .await?;
@@ -1671,13 +1864,21 @@ impl RemoteRuntime {
                 .ok_or("remote session not active".into());
         };
         if !live.alive.load(Ordering::SeqCst) || !live.session.is_open().await {
-            let reason = live.session.end_reason();
-            return Ok(
-                json!({"id":id,"state":"closed","permission":live.session.permission(),"displays":[],"rtt_ms":null,"verification_code":null,"error":ended_message(reason),"reason":reason,"retryable":retryable_end(reason)}),
-            );
+            return Ok(live.closed_status());
         }
         let (path, rtt) = live.session.path();
         let now = trace_time_ms();
+        if !live.host && live.peer_android.load(Ordering::Relaxed) {
+            let demand = live.viewer_demand.lock().unwrap();
+            let last = live.last_frame_ms.load(Ordering::Relaxed);
+            let mut stall = live.stream_stall.lock().unwrap();
+            if stall.observe(now, last, demand.visible, rtt) && live.active() && live.session.is_open_now() {
+                live.session.close_with_reason("stalled_peer_stream");
+            }
+        }
+        if !live.session.is_open_now() {
+            return Ok(live.closed_status());
+        }
         let previous = live.last_trace_ms.load(Ordering::Relaxed);
         if now.saturating_sub(previous) >= 5000
             && live
@@ -1724,6 +1925,7 @@ impl RemoteRuntime {
         }
         Ok(Vec::new())
     }
+
     pub async fn select(&self, id: &str, display: u32) -> Result<(), String> {
         let live = self
             .sessions
@@ -1858,13 +2060,13 @@ impl RemoteRuntime {
                 return Err("input queue full; session stopped".into());
             }
         };
-        let _send_guard = if is_move {
-            match live.send_lock.try_lock() {
+        let send_guard = if is_move {
+            match Arc::clone(&live.send_lock).try_lock_owned() {
                 Ok(guard) => guard,
                 Err(_) => return Ok(()),
             }
         } else {
-            live.send_lock.lock().await
+            Arc::clone(&live.send_lock).lock_owned().await
         };
         if !live.alive.load(Ordering::SeqCst) || !live.session.is_open().await {
             return Err("会话已结束，输入已停止".into());
@@ -1879,25 +2081,25 @@ impl RemoteRuntime {
                 return Ok(());
             }
         }
-        let mut bytes = b"FSI1".to_vec();
-        bytes.extend_from_slice(
-            &live
-                .send_sequence
-                .fetch_add(1, Ordering::SeqCst)
-                .wrapping_add(1)
-                .to_be_bytes(),
-        );
-        bytes.extend_from_slice(&payload);
-        live.session
-            .send(Frame {
-                channel: Channel::Control,
-                bytes,
-            })
-            .await
-            .map_err(|e| {
-                live.session.close();
+        // From this point on, cancelling a UI or bridge request must not abandon
+        // its input number or unlock the stream halfway through transmission.
+        let sender = Arc::clone(&live);
+        tokio::spawn(async move {
+            let _guard = send_guard;
+            let mut bytes = b"FSI1".to_vec();
+            let seq = sender.send_sequence.load(Ordering::SeqCst).wrapping_add(1);
+            bytes.extend_from_slice(&seq.to_be_bytes());
+            bytes.extend_from_slice(&payload);
+            sender.session.send(Frame { channel: Channel::Control, bytes }).await.map_err(|e| {
+                sender.session.close();
                 e.to_string()
-            })
+            })?;
+            sender.send_sequence.store(seq, Ordering::SeqCst);
+            Ok::<(), String>(())
+        }).await.map_err(|e| {
+            live.session.close();
+            e.to_string()
+        })?
     }
     pub async fn stop(&self, id: &str) {
         let live = self.sessions.lock().await.remove(id);
@@ -1952,6 +2154,97 @@ impl RemoteRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intermittent_demand_detects_a_stall_before_peer_close() {
+        // Sample offsets are relative to the last delivered frame.
+        for poll_ms in [750u64, 5_000] {
+            let mut stall = StreamStall::default();
+            let last = 1_000;
+            let observations = [(3_000, true, 90), (8_000, true, 90), (13_000, true, 1493),
+                (19_000, false, 1845), (24_000, true, 2219), (29_000, true, 2394),
+                (34_000, true, 3217)];
+            let mut detected_at = None;
+            let mut dt = 0;
+            while dt <= 35_000 {
+                if let Some((_, demand, rtt)) = observations.iter().rev().find(|(t, _, _)| *t <= dt) {
+                    let now = last + dt;
+                    stall.observe(now, last, *demand, Some(*rtt));
+                    if stall.stalled(now, last) {
+                        detected_at = Some(dt);
+                        break;
+                    }
+                }
+                dt += poll_ms;
+            }
+            assert!(detected_at.is_some_and(|dt| dt < 38_978), "{poll_ms} ms polling");
+            assert_eq!(stall.close_reason("session_ended", true, last+38_978, last), "stalled_peer_stream");
+            assert_eq!(stall.close_reason("session_ended", false, last+38_978, last), "session_ended");
+            for explicit in ["stopped", "authorization_failed", "input_sequence", "invalid_media_ack", "renewal_failed"] {
+                assert_eq!(stall.close_reason(explicit, true, last+38_978, last), explicit);
+            }
+            assert!(!stall.stalled(last+38_978, last+36_000), "a fresh frame cleared the stall");
+            assert!(!stall.stalled(last+60_000, last), "old network measurements cannot authorize recovery");
+        }
+    }
+
+    #[test]
+    fn increasing_rtt_detects_a_stall_while_the_original_connection_is_still_open() {
+        let mut stall = StreamStall::default();
+        let last = 1_000;
+        // Frame age, outstanding video demand and round-trip time, in milliseconds.
+        for (age, demand, rtt, expected) in [
+            (3_368, true, 90, false), (8_632, true, 90, false),
+            (13_863, true, 1_493, false), (19_115, false, 1_845, false),
+            (24_364, true, 2_219, false), (29_617, true, 2_394, false),
+            (34_864, true, 3_217, true),
+        ] {
+            let now = last + age;
+            stall.observe(now, last, demand, Some(rtt));
+            assert_eq!(stall.stalled(now, last), expected, "frame age {age}");
+        }
+    }
+
+    #[test]
+    fn short_interrupted_stream_requires_peer_close_and_link_evidence() {
+        // Video demand resumes while the direct route's RTT is still high.
+        let last = 10_000;
+        let samples = [(4_530,true,124), (9_776,false,1_542), (15_031,true,2_169)];
+        let simulate = |idle: bool, healthy: bool| {
+            let mut stall = StreamStall::default();
+            for (dt, requested, rtt) in samples {
+                assert!(!stall.observe(last+dt, last, requested && !idle, Some(if healthy {100} else {rtt})));
+            }
+            stall
+        };
+        let mut stall = simulate(false,false);
+        let end = last+17_938;
+        assert_eq!(stall.close_reason("session_ended",true,end,last), "stalled_peer_stream");
+        assert_eq!(stall.close_reason("session_ended",false,end,last), "session_ended");
+        for reason in ["authorization_failed","renewal_failed","stopped","input_sequence"] {
+            assert_eq!(stall.close_reason(reason,true,end,last), reason);
+        }
+        assert_eq!(simulate(true,false).close_reason("session_ended",true,end,last), "session_ended");
+        assert_eq!(simulate(false,true).close_reason("session_ended",true,end,last), "session_ended");
+        assert_eq!(stall.close_reason("session_ended",true,end+15_000,last), "session_ended");
+        stall.observe(end-500,end-600,true,Some(2_169));
+        assert_eq!(stall.close_reason("session_ended",true,end,end-600), "session_ended");
+    }
+
+    #[test]
+    fn static_idle_or_newly_requested_video_is_not_sustained_link_failure() {
+        let mut stall = StreamStall::default();
+        for t in [20_000, 25_000, 30_000, 35_000] {
+            stall.observe(t, 1_000, false, Some(3600));
+            assert!(!stall.stalled(t, 1_000));
+        }
+        stall.observe(39_000, 1_000, true, Some(3600));
+        assert!(!stall.stalled(39_000, 1_000));
+        for t in [44_000, 49_000, 54_000] {
+            stall.observe(t, 1_000, true, Some(80));
+            assert!(!stall.stalled(t, 1_000));
+        }
+    }
     #[test]
     fn capture_retry_wait_checks_cancellation_during_backoff_and_before_deadline() {
         let checks = AtomicU32::new(0);
@@ -2131,6 +2424,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn android_stalled_stream_recovers_once_and_hiding_cancels_resume() {
+        async fn demand(peer: &Session, active: bool) -> StreamDemand {
+            loop {
+                let frame = match peer.receive().await {
+                    Ok(frame) => frame,
+                    Err(farsail_transport::Error::Timeout) => continue,
+                    Err(e) => panic!("test connection ended: {e}"),
+                };
+                if let Some(request) = StreamDemand::parse(&frame.bytes)
+                    && request.active == active
+                {
+                    return request;
+                }
+            }
+        }
+        let (source, peer, _viewer, _host) = media_pair(163).await;
+        let directory = tempfile::tempdir().unwrap();
+        let store = farsail_client::WindowsStore::new(directory.path().into()).unwrap();
+        let client = Arc::new(NativeClient::new(Arc::new(store)).unwrap());
+        let runtime = RemoteRuntime::new(client.clone(), NativeFiles::new(client));
+        runtime.attach(source.clone(), false).await;
+        for bytes in [b"FSH1android".as_slice(), b"FSW0"] {
+            peer.send(Frame {
+                channel: Channel::Media,
+                bytes: bytes.to_vec(),
+            })
+            .await
+            .unwrap();
+        }
+        let first = tokio::time::timeout(Duration::from_secs(2), demand(&peer, true))
+            .await
+            .unwrap();
+        let pause = tokio::time::timeout(Duration::from_secs(8), demand(&peer, false))
+            .await
+            .unwrap();
+        let resume = tokio::time::timeout(Duration::from_secs(2), demand(&peer, true))
+            .await
+            .unwrap();
+        assert!(first.generation < pause.generation && pause.generation < resume.generation);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(6500), demand(&peer, false))
+                .await
+                .is_err()
+        );
+        peer.send(Frame {
+            channel: Channel::Media,
+            bytes: synthetic_media(1),
+        })
+        .await
+        .unwrap();
+        let second_pause = tokio::time::timeout(Duration::from_secs(8), demand(&peer, false))
+            .await
+            .unwrap();
+        assert!(second_pause.generation > resume.generation);
+        runtime.visibility(source.id(), 10, false).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), demand(&peer, true))
+                .await
+                .is_err()
+        );
+        assert!(source.is_open_now() && peer.is_open_now());
+        source.close();
+    }
+
+    #[tokio::test]
     async fn background_subscription_keeps_its_transport_without_sending_video() {
         let (source, target, _viewer, _host) = media_pair(117).await;
         let connection = source.stable_id();
@@ -2297,12 +2655,12 @@ mod tests {
             "stopped",
             "input_failed",
             "authorization_failed",
-            "lease_expired",
-            "renewal_failed",
             "session_ended",
         ] {
             assert!(!retryable_end(reason));
         }
+        assert!(retryable_end("lease_expired"));
+        assert!(retryable_end("renewal_failed"));
     }
 
     #[tokio::test]

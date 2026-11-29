@@ -76,11 +76,15 @@ export class ViewerDisplayGate {
     this.target = found.id;
     return true;
   }
-  resolve(list: RemoteDisplay[]): DisplayTicket | null {
-    if (this.stage !== "waiting_list" || !list.length) return null;
+  resolve(list: RemoteDisplay[], singlePhoneScreen = false): DisplayTicket | null {
+    const waitingForScreen =
+      this.stage === "waiting_list" ||
+      (this.stage === "unavailable" && this.issue === "missing");
+    if (!waitingForScreen || !list.length) return null;
     if (this.choice) {
       const match = matchRetainedDisplay(this.choice, list);
       if (match.kind !== "matched") {
+        if (singlePhoneScreen && list.length === 1) return this.choose(list[0]);
         this.stage = "unavailable";
         this.issue = match.kind;
         return null;
@@ -126,8 +130,13 @@ export class ViewerDisplayGate {
     return true;
   }
   acceptFrame(display: number) {
-    if (this.stage === "awaiting_frame" && display === this.target) {
+    if (
+      display === this.target &&
+      (this.stage === "awaiting_frame" ||
+        (this.stage === "unavailable" && this.issue === "timeout"))
+    ) {
       this.stage = "ready";
+      this.issue = null;
       return true;
     }
     return (
