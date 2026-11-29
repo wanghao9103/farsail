@@ -28,6 +28,30 @@ fn media_timeout(bytes: usize) -> Duration {
     // Retain a hard bound; this never extends an authorization lease.
     MEDIA_TIMEOUT + Duration::from_millis((bytes / 1000).min(4000) as u64)
 }
+
+async fn read_media_payload(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    mut bytes: &mut [u8],
+    idle: Duration,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    while !bytes.is_empty() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(Error::Timeout);
+        }
+        let read = tokio::time::timeout_at(deadline.min(now + idle), reader.read(bytes))
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(|_| Error::Timeout)?;
+        if read == 0 || tokio::time::Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
+        bytes = &mut bytes[read..];
+    }
+    Ok(())
+}
 const LIMIT: usize = 4096;
 const DISCOVERY_COOLDOWN: Duration = Duration::from_secs(30);
 const DISCOVERY_WINDOW: Duration = Duration::from_secs(8);
@@ -54,6 +78,8 @@ pub enum Error {
     Frame,
     #[error("transport timeout")]
     Timeout,
+    #[error("coordinator temporarily unavailable")]
+    CoordinatorUnavailable,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 fn io(e: impl std::fmt::Display) -> Error {
@@ -85,6 +111,38 @@ async fn within<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T>
     tokio::time::timeout(TIMEOUT, f)
         .await
         .map_err(|_| Error::Timeout)?
+}
+
+async fn lease_request<T, F: std::future::Future<Output = Result<T>>>(
+    deadline: Instant,
+    mut request: impl FnMut() -> F,
+) -> Result<T> {
+    // Only a previously checked lease covers these retries. Handshakes and
+    // peer acknowledgements do not use this path.
+    let mut delays = [250, 500].into_iter().map(Duration::from_millis);
+    loop {
+        if Instant::now() >= deadline {
+            return Err(Error::Closed);
+        }
+        let result = tokio::time::timeout_at(deadline.into(), request())
+            .await
+            .map_err(|_| Error::Closed)?;
+        if Instant::now() >= deadline {
+            return Err(Error::Closed);
+        }
+        match result {
+            Err(Error::CoordinatorUnavailable) => {
+                let Some(delay) = delays.next() else {
+                    return Err(Error::CoordinatorUnavailable);
+                };
+                if deadline.saturating_duration_since(Instant::now()) <= delay {
+                    return Err(Error::CoordinatorUnavailable);
+                }
+                tokio::time::sleep(delay).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -679,29 +737,44 @@ impl Session {
     pub fn close(&self) {
         // iroh replaces a peer close with LocallyClosed during cleanup. Preserve
         // the bounded peer cause first, otherwise recovery loses its eligibility.
-        let reason = self.end_reason();
-        self.end_reason.lock().unwrap().get_or_insert(reason);
-        self.closed.store(true, Ordering::SeqCst);
-        self.conn.close(0u32.into(), b"closed");
+        let reason = self.close_cause();
+        self.close_with_reason(reason);
     }
     pub fn close_with_reason(&self, reason: &'static str) {
         let mut saved = self.end_reason.lock().unwrap();
-        if saved.is_none() {
-            *saved = Some(reason);
-        }
+        let reason = *saved.get_or_insert(reason);
         self.closed.store(true, Ordering::SeqCst);
-        self.conn.close(0u32.into(), reason.as_bytes());
+        let wire_reason: &[u8] = match reason {
+            "session_ended" | "legacy_peer_close" => b"closed",
+            _ => reason.as_bytes(),
+        };
+        self.conn.close(0u32.into(), wire_reason);
     }
-    /// Only bounded public codes cross the UI; never transport internals or tokens.
     pub fn end_reason(&self) -> &'static str {
+        match self.close_cause() {
+            "legacy_peer_close" => "session_ended",
+            other => other,
+        }
+    }
+    /// The peer explicitly sent the unqualified close used by older builds.
+    /// Unknown errors, local cleanup and explicit stop/revocation are distinct.
+    pub fn is_legacy_generic_close(&self) -> bool {
+        self.close_cause() == "legacy_peer_close"
+    }
+    // Only bounded codes cross the runtime boundary.
+    fn close_cause(&self) -> &'static str {
         if let Some(reason) = *self.end_reason.lock().unwrap() {
             return reason;
         }
         use iroh::endpoint::ConnectionError;
         match self.conn.close_reason() {
-            Some(ConnectionError::TimedOut) => "network_timeout",
+            Some(ConnectionError::TimedOut | ConnectionError::Reset) => "network_timeout",
             Some(ConnectionError::ApplicationClosed(c)) => match c.reason.as_ref() {
+                b"" | b"closed" if c.error_code == 0u32.into() => "legacy_peer_close",
+                b"timeout" | b"network_timeout" => "network_timeout",
                 b"media_timeout" => "media_timeout",
+                b"stalled_peer_stream" => "stalled_peer_stream",
+                b"invalid_media_ack" => "invalid_media_ack",
                 b"input_failed" => "input_failed",
                 b"input_sequence" => "input_sequence",
                 b"lease_expired" => "lease_expired",
@@ -711,6 +784,9 @@ impl Session {
                 b"stopped" => "stopped",
                 _ => "session_ended",
             },
+            // An input/media guard can notice the hard deadline before the
+            // periodic expiry watcher. Both paths must report the same cause.
+            None if !self.closed.load(Ordering::SeqCst) && Instant::now() >= self.lease_deadline() => "lease_expired",
             _ => "session_ended",
         }
     }
@@ -824,19 +900,32 @@ impl Session {
         } else {
             TIMEOUT
         };
-        match tokio::time::timeout(read_timeout, rx.read_exact(&mut bytes)).await {
-            Ok(Ok(_)) => (),
-            Ok(Err(e)) if channel == Channel::Media => {
-                let _ = e;
-                return Err(Error::Timeout);
-            }
-            Ok(Err(e)) => return Err(io(e)),
-            Err(_) => {
+        // A large JPEG can keep arriving over several RTTs while the smaller
+        // display, ACK and control packets stay responsive.
+        let finish_timeout = if channel == Channel::Media && size >= 64 * 1024 {
+            let total = (read_timeout * 2).min(Duration::from_secs(10));
+            let deadline = tokio::time::Instant::now() + total;
+            if read_media_payload(&mut rx, &mut bytes, read_timeout, deadline)
+                .await
+                .is_err()
+            {
                 let _ = rx.stop(0u32.into());
                 return Err(Error::Timeout);
             }
-        }
-        match tokio::time::timeout(read_timeout, rx.read_to_end(0)).await {
+            read_timeout.min(deadline.saturating_duration_since(tokio::time::Instant::now()))
+        } else {
+            match tokio::time::timeout(read_timeout, rx.read_exact(&mut bytes)).await {
+                Ok(Ok(_)) => (),
+                Ok(Err(_)) if channel == Channel::Media => return Err(Error::Timeout),
+                Ok(Err(e)) => return Err(io(e)),
+                Err(_) => {
+                    let _ = rx.stop(0u32.into());
+                    return Err(Error::Timeout);
+                }
+            }
+            read_timeout
+        };
+        match tokio::time::timeout(finish_timeout, rx.read_to_end(0)).await {
             Ok(Ok(_)) => (),
             Ok(Err(_)) if channel == Channel::Media => return Err(Error::Timeout),
             Ok(Err(_)) => {
@@ -851,6 +940,21 @@ impl Session {
         self.guard(channel).await?;
         Ok(Frame { channel, bytes })
     }
+    fn lease_deadline(&self) -> Instant {
+        *self.deadline.read().unwrap()
+    }
+
+    fn install_claims(&self, claims: &Claims) -> Result<()> {
+        validate(claims, &self.id, self.permission, self.source, self.target)?;
+        let verified = claims.deadline()?;
+        let mut deadline = self.deadline.write().unwrap();
+        if self.closed.load(Ordering::SeqCst) || Instant::now() >= *deadline {
+            return Err(Error::Closed);
+        }
+        *deadline = verified;
+        Ok(())
+    }
+
     fn watch_source<A: Authority>(&self, authority: Arc<A>, mut token: String) {
         let s = self.clone();
         tokio::spawn(async move {
@@ -866,25 +970,27 @@ impl Session {
                         let Ok((mut tx, mut rx)) = incoming else { break };
                         let Ok(bytes) = within(async { rx.read_to_end(LIMIT).await.map_err(io) }).await else { break };
                         let Ok(offer) = serde_json::from_slice::<Offer>(&bytes) else { break };
-                        let Ok(c) = authority.inspect(&s.id, &offer.token).await else { break };
-                        if validate(&c, &s.id, s.permission, s.source, s.target).is_err() { break; }
-                        let Ok(deadline) = c.deadline() else { break };
+                        let Ok(c) = lease_request(s.lease_deadline(), || authority.inspect(&s.id, &offer.token)).await else { break };
+                        if s.install_claims(&c).is_err() { break; }
                         token = offer.token;
-                        *s.deadline.write().unwrap() = deadline;
                         failed_at = None;
                         if tx.write_all(b"ok").await.is_err() || tx.finish().is_err() { break; }
                     }
-                    _ = tick.tick() => {
-                        match authority.inspect(&s.id, &token).await {
-                            Ok(c) if validate(&c,&s.id,s.permission,s.source,s.target).is_ok() => {
-                                if let Ok(deadline) = c.deadline() { *s.deadline.write().unwrap() = deadline; failed_at = None; }
-                                else { break; }
-                            }
-                            _ => {
+                    // A slow check of the old grant must not prevent reading a
+                    // replacement offer. The offer is independently verified
+                    // against the coordinator before it can advance the deadline.
+                    checked = async {
+                        tick.tick().await;
+                        lease_request(s.lease_deadline(), || authority.inspect(&s.id, &token)).await
+                    } => {
+                        match checked {
+                            Ok(c) if s.install_claims(&c).is_ok() => failed_at = None,
+                            Err(Error::Denied) => {
                                 // Renewal rotates the grant before its message can arrive.
                                 // Do not extend the old local lease during this brief race.
                                 match failed_at { None => failed_at = Some(Instant::now()), Some(t) if t.elapsed() >= Duration::from_secs(2) => break, _ => {} }
                             }
+                            _ => break,
                         }
                     }
                 }
@@ -899,6 +1005,7 @@ impl Session {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(LEASE_POLL);
             let mut n = 0;
+            let mut reason = "renewal_failed";
             loop {
                 tick.tick().await;
                 if !s.is_open().await {
@@ -907,8 +1014,13 @@ impl Session {
                 n += 1;
                 if n >= 3 {
                     n = 0;
-                    let Ok(next) = authority.issue(&s.id, true).await else {
-                        break;
+                    let next = match lease_request(s.lease_deadline(), || authority.issue(&s.id, true)).await {
+                        Ok(next) => next,
+                        Err(Error::Denied) => {
+                            reason = "authorization_failed";
+                            break;
+                        }
+                        Err(_) => break,
                     };
                     let Ok((mut tx, mut rx)) = s.conn.open_bi().await else {
                         break;
@@ -930,19 +1042,17 @@ impl Session {
                     }
                     token = next;
                 }
-                match authority.inspect(&s.id, &token).await {
-                    Ok(c) if validate(&c, &s.id, s.permission, s.source, s.target).is_ok() => {
-                        if let Ok(deadline) = c.deadline() {
-                            *s.deadline.write().unwrap() = deadline;
-                        } else {
-                            break;
-                        }
+                match lease_request(s.lease_deadline(), || authority.inspect(&s.id, &token)).await {
+                    Ok(c) if s.install_claims(&c).is_ok() => (),
+                    Ok(_) | Err(Error::Denied) => {
+                        reason = "authorization_failed";
+                        break;
                     }
                     _ => break,
                 }
             }
             if s.is_open().await {
-                s.close_with_reason("renewal_failed");
+                s.close_with_reason(reason);
             }
         });
     }
@@ -996,6 +1106,242 @@ mod tests {
         }
     }
     struct FilesAuthority(TestAuthority);
+
+    #[tokio::test]
+    async fn media_payload_accepts_continuous_chunks_but_rejects_idle_or_trickling_streams() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut sender, mut receiver) = tokio::io::duplex(128);
+        let idle = Duration::from_millis(400);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let writer = async move {
+            for chunk in [b"ab", b"cd", b"ef", b"gh", b"ij"] {
+                tokio::time::sleep(Duration::from_millis(130)).await;
+                sender.write_all(chunk).await.unwrap();
+            }
+        };
+        let mut bytes = [0; 10];
+        let (_, result) = tokio::join!(
+            writer,
+            read_media_payload(&mut receiver, &mut bytes, idle, deadline)
+        );
+        assert!(result.is_ok() && &bytes == b"abcdefghij");
+
+        for first_chunk in [&b""[..], &b"start"[..]] {
+            let (mut sender, mut receiver) = tokio::io::duplex(128);
+            sender.write_all(first_chunk).await.unwrap();
+            let idle = Duration::from_millis(100);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                read_media_payload(&mut receiver, &mut bytes, idle, deadline),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(Error::Timeout)));
+        }
+
+        let (mut sender, mut receiver) = tokio::io::duplex(128);
+        let trickle = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if sender.write_all(&[1]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut slow_frame = [0; 128];
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_media_payload(&mut receiver, &mut slow_frame, idle, deadline),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Error::Timeout)));
+        assert!(slow_frame[0] > 0);
+        trickle.abort();
+    }
+
+    #[tokio::test]
+    async fn large_media_stream_progresses_across_the_old_whole_frame_timeout() {
+        let (source, target, authority) = pair().await;
+        let (viewer, host) = tokio::join!(
+            source.connect(
+                target.addr(),
+                "test-session",
+                RemotePermission::View,
+                authority.clone()
+            ),
+            target.accept(authority.clone()),
+        );
+        let (viewer, host) = (viewer.unwrap(), host.unwrap());
+        let payload = vec![0x9b; 96 * 1024];
+        let send = async {
+            let mut stream = host.conn.open_uni().await.unwrap();
+            let mut head = [1, Channel::Media.tag(), 0, 0, 0, 0];
+            head[2..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+            stream.write_all(&head).await.unwrap();
+            for chunk in payload.chunks(16 * 1024) {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                stream.write_all(chunk).await.unwrap();
+            }
+            stream.finish().unwrap();
+        };
+        let (_, frame) = tokio::join!(send, viewer.receive());
+        assert_eq!(frame.unwrap().bytes, payload);
+        viewer.close();
+        host.close();
+        source.close().await;
+        target.close().await;
+    }
+
+    struct TransientRenewal {
+        authority: Arc<TestAuthority>,
+        fail_issue: AtomicBool,
+        fail_inspect: AtomicBool,
+    }
+    impl Authority for TransientRenewal {
+        async fn inspect(&self, id: &str, token: &str) -> Result<Claims> {
+            if token == "grant-2" && self.fail_inspect.swap(false, Ordering::SeqCst) {
+                return Err(Error::CoordinatorUnavailable);
+            }
+            self.authority.inspect(id, token).await
+        }
+        async fn issue(&self, id: &str, renew: bool) -> Result<String> {
+            if renew && self.fail_issue.swap(false, Ordering::SeqCst) {
+                // The coordinator committed the rotation, but its reply was lost.
+                self.authority.issue(id, true).await?;
+                return Err(Error::CoordinatorUnavailable);
+            }
+            self.authority.issue(id, renew).await
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_renewal_keeps_the_same_authorized_connection() {
+        let (source, target, authority) = pair().await;
+        let auth = Arc::new(TransientRenewal {
+            authority,
+            fail_issue: AtomicBool::new(true),
+            fail_inspect: AtomicBool::new(true),
+        });
+        let (client, host) = tokio::join!(
+            source.connect(
+                target.addr(),
+                "test-session",
+                RemotePermission::View,
+                auth.clone()
+            ),
+            target.accept(auth.clone()),
+        );
+        let (client, host) = (client.unwrap(), host.unwrap());
+        let original = client.stable_id();
+        tokio::time::timeout(Duration::from_secs(9), async {
+            while *auth.authority.current.lock().await < 3 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !auth.fail_issue.load(Ordering::SeqCst) && !auth.fail_inspect.load(Ordering::SeqCst)
+        );
+        assert_eq!(original, client.stable_id());
+        assert!(client.is_open_now() && host.is_open_now());
+        host.send(Frame {
+            channel: Channel::Media,
+            bytes: vec![7],
+        })
+        .await
+        .unwrap();
+        assert_eq!(client.receive().await.unwrap().bytes, [7]);
+        client.close();
+        host.close();
+        source.close().await;
+        target.close().await;
+    }
+
+    // Delay one periodic inspection on the viewer while the host remains able
+    // to obtain a freshly authorized grant from the same coordinator.
+    struct SlowViewerPoll {
+        authority: Arc<TestAuthority>,
+        stall_next: AtomicBool,
+        stalled: tokio::sync::Notify,
+        verified_replacement: tokio::sync::Notify,
+    }
+    impl Authority for SlowViewerPoll {
+        async fn inspect(&self, id: &str, token: &str) -> Result<Claims> {
+            if self.stall_next.swap(false, Ordering::SeqCst) {
+                self.stalled.notify_one();
+                std::future::pending::<()>().await;
+            }
+            let claims = self.authority.inspect(id, token).await?;
+            if token != "grant-0" {
+                self.verified_replacement.notify_one();
+            }
+            Ok(claims)
+        }
+        async fn issue(&self, id: &str, renew: bool) -> Result<String> {
+            self.authority.issue(id, renew).await
+        }
+    }
+    #[tokio::test]
+    async fn fresh_grant_can_be_verified_while_the_previous_poll_is_stalled() {
+        let (source, target, authority) = pair().await;
+        let viewer = Arc::new(SlowViewerPoll {
+            authority: authority.clone(),
+            stall_next: AtomicBool::new(false),
+            stalled: Default::default(),
+            verified_replacement: Default::default(),
+        });
+        let (client, host) = tokio::join!(
+            source.connect(target.addr(), "test-session", RemotePermission::View, viewer.clone()),
+            target.accept(authority),
+        );
+        let (client, host) = (client.unwrap(), host.unwrap());
+        viewer.stall_next.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), viewer.stalled.notified()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), viewer.verified_replacement.notified()).await.unwrap();
+        host.send(Frame { channel: Channel::Media, bytes: vec![11] }).await.unwrap();
+        assert_eq!(client.receive().await.unwrap().bytes, [11]);
+        client.close();
+        host.close();
+        source.close().await;
+        target.close().await;
+    }
+
+    #[tokio::test]
+    async fn renewal_retries_only_availability_and_never_crosses_the_old_deadline() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut calls = 0;
+        let result = lease_request(deadline, || {
+            calls += 1;
+            std::future::ready(Err::<(), _>(Error::Denied))
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Denied)) && calls == 1);
+        calls = 0;
+        let result = lease_request(deadline, || {
+            calls += 1;
+            std::future::ready(Err::<(), _>(Error::CoordinatorUnavailable))
+        })
+        .await;
+        assert!(matches!(result, Err(Error::CoordinatorUnavailable)) && calls == 3);
+        let result = lease_request(Instant::now() + Duration::from_millis(30), || async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(())
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Closed)));
+        calls = 0;
+        let result = lease_request(Instant::now(), || {
+            calls += 1;
+            std::future::ready(Ok(()))
+        })
+        .await;
+        assert!(matches!(result, Err(Error::Closed)) && calls == 0);
+    }
     impl Authority for FilesAuthority {
         async fn inspect(&self, id: &str, token: &str) -> Result<Claims> {
             if !matches!(id, "test-session" | "next-files") {
@@ -1762,6 +2108,8 @@ mod tests {
         auth.revoked.store(true, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(!src.is_open().await && !dst.is_open().await);
+        assert_eq!(src.end_reason(), "authorization_failed");
+        assert_eq!(dst.end_reason(), "authorization_failed");
         assert!(matches!(
             src.send(Frame {
                 channel: Channel::Media,
@@ -1802,6 +2150,29 @@ mod tests {
         // Local cleanup must preserve the original actionable cause.
         dst.close();
         assert_eq!(dst.end_reason(), "media_timeout");
+        source.close().await;
+        target.close().await;
+    }
+    #[tokio::test]
+    async fn stalled_peer_stream_retains_its_reason_after_peer_cleanup() {
+        let (source, target, auth) = pair().await;
+        let host = tokio::spawn({
+            let target = target.clone();
+            let auth = auth.clone();
+            async move { target.accept(auth).await.unwrap() }
+        });
+        let src = source
+            .connect(target.addr(), "test-session", RemotePermission::View, auth)
+            .await
+            .unwrap();
+        let dst = host.await.unwrap();
+        src.close_with_reason("stalled_peer_stream");
+        tokio::time::timeout(Duration::from_secs(3), dst.wait_closed())
+            .await
+            .unwrap();
+        assert_eq!(dst.end_reason(), "stalled_peer_stream");
+        dst.close();
+        assert_eq!(dst.end_reason(), "stalled_peer_stream");
         source.close().await;
         target.close().await;
     }
@@ -1985,6 +2356,50 @@ mod tests {
         source.close().await;
         target.close().await;
     }
+    #[tokio::test]
+    async fn only_unqualified_peer_close_is_legacy_after_cleanup() {
+        for (code, bytes, reason, legacy) in [
+            (0u32, &b"closed"[..], "session_ended", true),
+            (0, &b""[..], "session_ended", true),
+            (1, &b"closed"[..], "session_ended", false),
+            (0, &b"invalid_media_ack"[..], "invalid_media_ack", false),
+            (0, &b"stopped"[..], "stopped", false),
+            (0, &b"unknown_reason"[..], "session_ended", false),
+        ] {
+            let (source, target, auth) = pair().await;
+            let (viewer, host) = tokio::join!(
+                source.connect(target.addr(), "test-session", RemotePermission::View, auth.clone()),
+                target.accept(auth),
+            );
+            let (viewer, host) = (viewer.unwrap(), host.unwrap());
+            host.conn.close(code.into(), bytes);
+            tokio::time::timeout(Duration::from_secs(3), viewer.wait_closed()).await.unwrap();
+            viewer.close();
+            assert_eq!(viewer.end_reason(), reason);
+            assert_eq!(viewer.is_legacy_generic_close(), legacy);
+            target.close().await;
+            source.close().await;
+        }
+    }
+    #[tokio::test]
+    async fn expired_guard_preserves_the_cause_for_both_peers() {
+        let (source, target, auth) = pair().await;
+        let (viewer, host) = tokio::join!(
+            source.connect(target.addr(), "test-session", RemotePermission::View, auth.clone()),
+            target.accept(auth.clone()),
+        );
+        let (viewer, host) = (viewer.unwrap(), host.unwrap());
+        auth.stalled.store(true, Ordering::SeqCst);
+        *viewer.deadline.write().unwrap() = Instant::now();
+        assert!(matches!(viewer.guard(Channel::Media).await, Err(Error::Closed)));
+        assert_eq!(viewer.end_reason(), "lease_expired");
+        tokio::time::timeout(Duration::from_secs(3), host.wait_closed()).await.unwrap();
+        assert_eq!(host.end_reason(), "lease_expired");
+        host.close();
+        source.close().await;
+        target.close().await;
+    }
+
     #[tokio::test]
     async fn local_deadline_closes_streams_while_authority_is_unreachable() {
         let (source, target, auth) = pair().await;

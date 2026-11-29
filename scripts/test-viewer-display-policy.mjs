@@ -82,6 +82,25 @@ test("explicit selection recovers an unavailable screen without replaying stale 
     "late timeout cannot hide a recovered frame",
   );
 });
+test("a phone restores its only screen after its dimensions and ID change", () => {
+  const rotated = { ...primary, id: 7, width: 1080, height: 1920 };
+  const gate = new ViewerDisplayGate(primary, true);
+  assert.equal(gate.resolve([], true), null);
+  const ticket = gate.resolve([rotated], true);
+  assert.equal(ticket.display, 7);
+  assert(gate.requested(ticket));
+  assert(gate.acceptFrame(7));
+});
+test("the first matching frame still restores a timed-out selection", () => {
+  const gate = new ViewerDisplayGate(primary, true);
+  const ticket = gate.resolve([primary]);
+  assert(gate.requested(ticket));
+  assert(gate.fail(ticket, "timeout"));
+  assert(!gate.canControl());
+  assert(!gate.acceptFrame(2));
+  assert(gate.acceptFrame(1));
+  assert(gate.canControl());
+});
 test("screen choices cannot overlap a request or an unconfirmed target frame", () => {
   const gate = new ViewerDisplayGate(secondary, true);
   const pending = gate.resolve([primary, secondary]);
@@ -154,7 +173,7 @@ test("failure is not reissued by polling and stop rejects every late frame or ca
   assert(gate.requested(ticket));
   assert(gate.fail(ticket, "timeout"));
   assert.equal(gate.resolve([primary, secondary]), null);
-  assert(!gate.acceptFrame(2));
+  assert(!gate.acceptFrame(1));
   const retry = gate.choose(secondary);
   gate.stop();
   assert(!gate.requested(retry));

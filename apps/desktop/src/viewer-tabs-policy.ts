@@ -98,3 +98,23 @@ export class ViewerTabsController<T> {
     }
   }
 }
+type EndedViewer = { state: string; reason?: string; retryable?: boolean };
+export type ManualViewerRecoveryReason = "capture_failed" | "renewal_failed" | "session_ended";
+
+export function automaticViewerRecovery(status?: EndedViewer): boolean {
+  return (
+    status?.state === "closed" &&
+    status.retryable === true &&
+    ["network_timeout", "media_timeout", "lease_expired", "renewal_failed", "stalled_peer_stream"].includes(
+      status.reason ?? "",
+    )
+  );
+}
+
+export function manualViewerRecovery(status?: EndedViewer): ManualViewerRecoveryReason | null {
+  if (status?.state !== "closed") return null;
+  const reason = status.reason;
+  return reason === "capture_failed" || reason === "renewal_failed" || reason === "session_ended"
+    ? reason
+    : null;
+}

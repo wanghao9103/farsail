@@ -1,7 +1,32 @@
 // No DOM, browser, native commands, network or OS input is started.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ViewerTabsController } from "../apps/desktop/src/viewer-tabs-policy.ts";
+import { automaticViewerRecovery, manualViewerRecovery, ViewerTabsController } from "../apps/desktop/src/viewer-tabs-policy.ts";
+
+test("only a recognized retryable native status can automatically request a new session", () => {
+  for (const reason of ["stalled_peer_stream", "lease_expired", "renewal_failed", "media_timeout", "network_timeout"]) {
+    assert(automaticViewerRecovery({ state: "closed", reason, retryable: true }));
+    assert(!automaticViewerRecovery({ state: "direct", reason, retryable: true }));
+    assert(!automaticViewerRecovery({ state: "closed", reason, retryable: false }));
+  }
+  for (const reason of ["session_ended", "stopped", "revoked", "rejected", "authorization_failed", "input_sequence", "invalid_media_ack", "capture_failed"]) {
+    assert(!automaticViewerRecovery({ state: "closed", reason, retryable: true }));
+  }
+  assert(!automaticViewerRecovery());
+});
+
+test("an unclassified closed connection only offers an explicit fresh request", () => {
+  const ended = { state: "closed", reason: "session_ended", retryable: true };
+  assert.equal(manualViewerRecovery(ended), "session_ended");
+  assert.equal(automaticViewerRecovery(ended), false);
+  assert.equal(manualViewerRecovery({ ...ended, state: "direct" }), null);
+  for (const reason of ["capture_failed", "renewal_failed"]) {
+    assert.equal(manualViewerRecovery({ ...ended, reason }), reason);
+  }
+  for (const reason of ["stopped", "revoked", "authorization_failed", "input_failed", "input_sequence", "invalid_media_ack"]) {
+    assert.equal(manualViewerRecovery({ ...ended, reason }), null);
+  }
+});
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const deferred = () => {

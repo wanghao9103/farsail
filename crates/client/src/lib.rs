@@ -44,6 +44,67 @@ pub enum Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransportCleanup {
+    Revoke,
+    EndTransport,
+}
+
+impl TransportCleanup {
+    fn for_closed_session(permission: RemotePermission, reason: &str) -> Self {
+        if matches!(permission, RemotePermission::View | RemotePermission::Control)
+            && matches!(
+                reason,
+                "timeout"
+                    | "network_timeout"
+                    | "media_timeout"
+                    | "lease_expired"
+                    | "renewal_failed"
+                    | "stalled_peer_stream"
+            )
+        {
+            Self::EndTransport
+        } else {
+            Self::Revoke
+        }
+    }
+}
+
+fn authority_error(error: Error) -> farsail_transport::Error {
+    use farsail_transport::Error::{CoordinatorUnavailable, Denied};
+    use std::io::ErrorKind;
+
+    match error {
+        Error::Http(408 | 429 | 502 | 503 | 504, _) => CoordinatorUnavailable,
+        Error::Network(error) => {
+            if error.is_timeout() {
+                return CoordinatorUnavailable;
+            }
+            let mut cause = std::error::Error::source(&error);
+            while let Some(current) = cause {
+                if let Some(io) = current.downcast_ref::<std::io::Error>()
+                    && matches!(
+                        io.kind(),
+                        ErrorKind::ConnectionRefused
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::TimedOut
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::UnexpectedEof
+                            | ErrorKind::NetworkUnreachable
+                            | ErrorKind::HostUnreachable
+                    )
+                {
+                    return CoordinatorUnavailable;
+                }
+                cause = current.source();
+            }
+            Denied
+        }
+        _ => Denied,
+    }
+}
+
 // Same desktop defaults for explicit start and remembered sharing restoration.
 // HTTPS deployment serves its authenticated relay on8443; loopback HTTP tests
 // remain direct-only. This selects configuration, never disables TLS verification.
@@ -1675,6 +1736,12 @@ impl NativeClient {
         let start = Instant::now();
         let mut response = request.send().await?;
         let status = response.status();
+        if !status.is_success() {
+            return Err(Error::Http(
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("request failed").into(),
+            ));
+        }
         let mut bytes = Vec::new();
         const MAX: usize = 4096;
         if response.content_length().is_some_and(|n| n > MAX as u64) {
@@ -1685,12 +1752,6 @@ impl NativeClient {
                 return Err(Error::Invalid("transport response too large".into()));
             }
             bytes.extend_from_slice(&chunk);
-        }
-        if !status.is_success() {
-            return Err(Error::Http(
-                status.as_u16(),
-                status.canonical_reason().unwrap_or("request failed").into(),
-            ));
         }
         let mut value: Value = if bytes.is_empty() {
             Value::Null
@@ -1935,7 +1996,10 @@ impl NativeClient {
         {
             sessions.remove(&id);
             drop(sessions);
-            self.invalidate_transport_grant(&id).await;
+            // The lease check can see expiry before the connection watcher.
+            old.close();
+            self.finish_transport_grant(&id, old.permission(), old.end_reason())
+                .await;
             return Ok(json!({"id":id,"state":"closed","rtt_ms":null}));
         }
         Ok(json!({"id":id,"state":"closed","rtt_ms":null}))
@@ -2030,7 +2094,9 @@ impl NativeClient {
             {
                 sessions.remove(&id);
                 drop(sessions);
-                owner.invalidate_transport_grant(&id).await;
+                owner
+                    .finish_transport_grant(&id, session.permission(), session.end_reason())
+                    .await;
             }
         });
         true
@@ -2065,24 +2131,57 @@ impl NativeClient {
         next
     }
     async fn invalidate_transport_grant(&self, id: &str) {
+        self.clear_transport_grant(id, TransportCleanup::Revoke).await;
+    }
+    async fn finish_transport_grant(&self, id: &str, permission: RemotePermission, reason: &str) {
+        let cleanup = TransportCleanup::for_closed_session(permission, reason);
+        self.clear_transport_grant(id, cleanup).await;
+    }
+    async fn clear_transport_grant(&self, id: &str, cleanup: TransportCleanup) {
         self.transport_identities.lock().await.remove(id);
-        let (base, credential) = {
+        let (base, credential, cleanup) = {
             let mut state = self.state.lock().await;
-            let target = state.grant.remove(id).is_some();
-            let bearer = if target {
+            let grant = state.grant.remove(id);
+            let host_epoch = self.host_state.load(Ordering::SeqCst);
+            let permission_stopped = grant.as_ref().is_some_and(|grant| {
+                grant.permission != RemotePermission::Files
+                    && (host_epoch & 1 == 0 || grant.permission_epoch != host_epoch)
+            });
+            let cleanup = if self.signing_out.load(Ordering::SeqCst) || permission_stopped {
+                TransportCleanup::Revoke
+            } else {
+                cleanup
+            };
+            let bearer = if grant.is_some() {
                 state.device.as_ref().map(|d| d.device_token.clone())
             } else {
                 state.login.as_ref().map(|l| l.access_token.clone())
             };
-            (state.base.clone(), bearer)
+            (state.base.clone(), bearer, cleanup)
         };
         if let Some(credential) = credential {
             let http = self.http.clone();
-            let path = format!("{base}/v1/remote/{id}/revoke");
+            let remote = format!("{base}/v1/remote/{id}");
             tokio::spawn(async move {
+                if cleanup == TransportCleanup::EndTransport {
+                    let ended = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        http.post(format!("{remote}/transport-end"))
+                            .bearer_auth(&credential)
+                            .send(),
+                    )
+                    .await;
+                    if matches!(ended, Ok(Ok(response)) if response.status().is_success()) {
+                        return;
+                    }
+                    // Unsupported coordinators still revoke the old approval.
+                    // An unconfirmed end also falls back to the original fail-closed path.
+                }
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
-                    http.post(path).bearer_auth(credential).send(),
+                    http.post(format!("{remote}/revoke"))
+                        .bearer_auth(credential)
+                        .send(),
                 )
                 .await;
             });
@@ -2117,7 +2216,7 @@ impl Authority for NativeClient {
                 None,
             )
             .await
-            .map_err(|_| farsail_transport::Error::Denied)?;
+            .map_err(authority_error)?;
         let mut claims: Claims =
             serde_json::from_value(v).map_err(|_| farsail_transport::Error::Denied)?;
         // transport_request_as already deducted the HTTP time from expires_in.
@@ -2172,7 +2271,7 @@ impl Authority for NativeClient {
                 None,
             )
             .await
-            .map_err(|_| farsail_transport::Error::Denied)?;
+            .map_err(authority_error)?;
         let token = v["grant_token"]
             .as_str()
             .ok_or(farsail_transport::Error::Denied)?
@@ -2230,6 +2329,194 @@ fn read_json<T: DeserializeOwned>(store: &dyn SecureStore, key: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_cleanup_requires_a_known_screen_timeout() {
+        use TransportCleanup::{EndTransport, Revoke};
+
+        for reason in [
+            "timeout",
+            "network_timeout",
+            "media_timeout",
+            "lease_expired",
+            "renewal_failed",
+            "stalled_peer_stream",
+        ] {
+            for permission in [RemotePermission::View, RemotePermission::Control] {
+                assert_eq!(
+                    TransportCleanup::for_closed_session(permission, reason),
+                    EndTransport
+                );
+            }
+            assert_eq!(
+                TransportCleanup::for_closed_session(RemotePermission::Files, reason),
+                Revoke
+            );
+        }
+        for reason in [
+            "stopped",
+            "authorization_failed",
+            "capture_failed",
+            "session_ended",
+            "",
+        ] {
+            assert_eq!(
+                TransportCleanup::for_closed_session(RemotePermission::Control, reason),
+                Revoke
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_cleanup_clears_local_credentials_and_falls_back_for_old_coordinators() {
+        use axum::{Router, body::Bytes, extract::Path, http::HeaderMap, routing::post};
+        use reqwest::StatusCode;
+
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/v1/remote/{id}/{operation}",
+            post(
+                move |Path((id, operation)): Path<(String, String)>,
+                      headers: HeaderMap,
+                      body: Bytes| {
+                    let requests = requests.clone();
+                    async move {
+                        let status = if id == "legacy" && operation == "transport-end" {
+                            StatusCode::NOT_FOUND
+                        } else {
+                            StatusCode::OK
+                        };
+                        let bearer = headers["authorization"].to_str().unwrap().to_owned();
+                        requests.send((id, operation, bearer, body.len())).unwrap();
+                        status
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = NativeClient::new(Arc::new(MemoryStore::default())).unwrap();
+        client.set_server(&base).await.unwrap();
+        client.host_state.store(1, Ordering::SeqCst);
+        let cases = [
+            (
+                "screen", RemotePermission::Control, "media_timeout", &["transport-end"][..], "device-proof",
+            ),
+            (
+                "legacy", RemotePermission::View, "lease_expired", &["transport-end", "revoke"][..], "user-proof",
+            ),
+            (
+                "file", RemotePermission::Files, "network_timeout", &["revoke"][..], "device-proof",
+            ),
+            (
+                "stop", RemotePermission::View, "stopped", &["revoke"][..], "user-proof",
+            ),
+            (
+                "disabled-host", RemotePermission::View, "media_timeout", &["revoke"][..], "device-proof",
+            ),
+            (
+                "signing-out", RemotePermission::View, "media_timeout", &["revoke"][..], "user-proof",
+            ),
+        ];
+        {
+            let mut state = client.state.lock().await;
+            state.device = Some(DeviceCredential {
+                id: "device".into(),
+                device_token: "device-proof".into(),
+                owner_id: "owner".into(),
+                session_id: "login".into(),
+            });
+            state.generation = Some(1);
+            state.login = Some(Login {
+                access_token: "user-proof".into(),
+                refresh_token: "refresh".into(),
+                session_id: "login".into(),
+                access_expires_in: 3600,
+            });
+            let identity = DeviceSnapshot::from_state(&state).unwrap();
+            for (id, permission, _, _, bearer) in cases {
+                if bearer == "device-proof" {
+                    state.grant.insert(
+                        id.into(),
+                        LocalGrant {
+                            token: "previous-approval".into(),
+                            permission,
+                            permission_epoch: if id == "disabled-host" { 3 } else { 1 },
+                        },
+                    );
+                }
+                client
+                    .transport_identities
+                    .lock()
+                    .await
+                    .insert(id.into(), (0, identity.clone()));
+            }
+        }
+        for (id, permission, reason, operations, bearer) in cases {
+            client.signing_out.store(id == "signing-out", Ordering::SeqCst);
+            client.finish_transport_grant(id, permission, reason).await;
+            assert!(!client.state.lock().await.grant.contains_key(id));
+            assert!(!client.transport_identities.lock().await.contains_key(id));
+            assert!(Authority::issue(&client, id, false).await.is_err());
+            for operation in operations {
+                let request = tokio::time::timeout(Duration::from_secs(3), received.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    request,
+                    (id.to_owned(), (*operation).to_owned(), format!("Bearer {bearer}"), 0)
+                );
+            }
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(50), received.recv()).await.is_err());
+        server.abort();
+    }
+
+    #[test]
+    fn only_temporary_coordinator_responses_allow_lease_retries() {
+        for status in [408, 429, 502, 503, 504] {
+            assert!(matches!(
+                authority_error(Error::Http(status, String::new())),
+                farsail_transport::Error::CoordinatorUnavailable
+            ));
+        }
+        for error in [
+            Error::Http(401, String::new()),
+            Error::Http(403, String::new()),
+            Error::Http(404, String::new()),
+            Error::Http(409, String::new()),
+            Error::Invalid("malformed claims".into()),
+            Error::SignedOut,
+            Error::Unbound,
+        ] {
+            assert!(matches!(
+                authority_error(error),
+                farsail_transport::Error::Denied
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn coordinator_connection_refused_is_distinct_from_denied() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let error = Http::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .unwrap()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            authority_error(Error::Network(error)),
+            farsail_transport::Error::CoordinatorUnavailable
+        ));
+    }
     async fn lease_fixture(
         ttl: i64,
     ) -> (

@@ -593,6 +593,22 @@ impl Host {
             l.inputs.clear();
         }
     }
+    fn note_media_stall(&self, session: &Session) {
+        let mut local = self.local.lock().unwrap();
+        if local.viewport_edge.is_some()
+            && local.video_demand.active
+            && local
+                .session
+                .as_ref()
+                .is_some_and(|s| s.stable_id() == session.stable_id())
+            && local.delivery_quality.reduce_on_stall(Instant::now())
+        {
+            // A queued JPEG still has the old quality. In-flight capture
+            // callbacks verify their settings again before publishing.
+            self.frames.send_replace(None);
+        }
+    }
+
     async fn send_frames(
         &self,
         session: Session,
@@ -644,6 +660,7 @@ impl Host {
         let mut progress = Instant::now();
         let mut last_attempt = Instant::now();
         let mut send_failures = 0u8;
+        let mut ack_stall_reported = false;
         loop {
             if !self.client.hosting_enabled() || !session.is_open_now() {
                 break;
@@ -652,6 +669,7 @@ impl Host {
             match window.acknowledge(sequence) {
                 Ok(true) => {
                     progress = Instant::now();
+                    ack_stall_reported = false;
                     let mut l = self.local.lock().unwrap();
                     if l.session
                         .as_ref()
@@ -687,6 +705,7 @@ impl Host {
             let video_active = demand.borrow().active;
             if !video_active && !window.is_empty() {
                 window.discard_pending();
+                ack_stall_reported = false;
                 let mut local = self.local.lock().unwrap();
                 if local
                     .session
@@ -700,14 +719,17 @@ impl Host {
                 session.close_with_reason("media_timeout");
                 break;
             }
+            let ack_stalled = video_active
+                && !window.is_empty()
+                && last_attempt.elapsed() >= Duration::from_secs(4);
+            if ack_stalled && !ack_stall_reported {
+                self.note_media_stall(&session);
+                ack_stall_reported = true;
+            }
             // Receiver read timeouts discard a JPEG without producing FSA1.
             // If both slots were dropped, send one fresh frame on this same
             // authorized connection. Never restart the 15-second ACK deadline.
-            if video_active
-                && last_attempt.elapsed() >= Duration::from_secs(4)
-                && let Some(sequence) = window.retry_stalled()
-            {
-                last_attempt = Instant::now();
+            if ack_stalled && let Some(sequence) = window.retry_stalled() {
                 let mut local = self.local.lock().unwrap();
                 if local
                     .session
@@ -789,6 +811,7 @@ impl Host {
                                     layout = image.meta.layout;
                                 }
                                 Err(farsail_transport::Error::Timeout) => {
+                                    self.note_media_stall(&session);
                                     send_failures += 1;
                                     if send_failures >= 3 {
                                         session.close_with_reason("media_timeout");
@@ -818,6 +841,7 @@ impl Host {
                         match sent {
                             Ok(()) => send_failures = 0,
                             Err(farsail_transport::Error::Timeout) => {
+                                self.note_media_stall(&session);
                                 window.failed(image.meta.sequence);
                                 send_failures += 1;
                                 if send_failures >= 3 {

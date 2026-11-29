@@ -87,7 +87,7 @@ async fn call(
     if op == "revoke_remote"
         && let Some(id) = args.get("id").and_then(serde_json::Value::as_str)
     {
-        viewer::cancel_session(window.app_handle(), id);
+        viewer::cancel_session(&window, id)?;
         files.stop(id);
         remote.stop(id).await;
     }
@@ -283,12 +283,7 @@ async fn transport_close(
     files: tauri::State<'_, Arc<NativeFiles>>,
     id: String,
 ) -> Result<(), String> {
-    viewer::scoped(&window, &id)?;
-    if window.label() != "main" {
-        viewer::cancel(window.app_handle(), window.label());
-    } else {
-        viewer::cancel_session(window.app_handle(), &id);
-    }
+    viewer::cancel_session(&window, &id)?;
     files.stop(&id);
     remote.stop(&id).await;
     let _ = client

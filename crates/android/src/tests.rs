@@ -193,7 +193,7 @@ async fn acknowledged_image(viewer: &Session, source: (u32, u32)) -> JpegFrame {
 async fn four_window_sizes_reduce_payload_and_restore_native_quality_without_changing_input_geometry()
  {
     let source = (2340, 1080);
-    let rgba = textured_rgba(source.0, source.1);
+    let rgba = Arc::new(textured_rgba(source.0, source.1));
     let full = capture::encode_rgba(&rgba, source.0, source.1, source.0 as usize * 4, 1).unwrap();
     let desktop = Transport::bind([120; 32], Config::default()).await.unwrap();
     let mut hosts = Vec::new();
@@ -236,7 +236,18 @@ async fn four_window_sizes_reduce_payload_and_restore_native_quality_without_cha
         viewers.push((viewer.clone(), viewer.stable_id(), request.edge));
     }
     for (h, layout, _) in &hosts {
-        assert!(h.publish_rgba(&rgba, source.0, source.1, source.0 as usize * 4, *layout));
+        // Android encodes on a capture thread. Leave this test runtime free
+        // to transmit earlier frames while the other phones encode theirs.
+        let h = h.clone();
+        let layout = *layout;
+        let pixels = rgba.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || {
+                h.publish_rgba(&pixels, source.0, source.1, source.0 as usize * 4, layout)
+            })
+            .await
+            .unwrap()
+        );
     }
     let mut compact_bytes = 0;
     for (index, (viewer, _, edge)) in viewers.iter().enumerate() {
@@ -302,6 +313,10 @@ async fn four_window_sizes_reduce_payload_and_restore_native_quality_without_cha
         native.jpeg, full.jpeg,
         "manual native mode restores exactly the original JPEG quality"
     );
+    let peer = h.local.lock().unwrap().session.clone().unwrap();
+    h.note_media_stall(&peer);
+    assert_eq!(Host::settings(&h.local.lock().unwrap()).quality, 90);
+    assert!(h.frames.borrow().is_some(), "manual JPEG stays available");
     assert_eq!(native.meta.layout, *layout);
     assert!(h.input_valid(id, 0, *layout));
     let settings = { Host::settings(&h.local.lock().unwrap()) };
@@ -329,18 +344,41 @@ async fn four_window_sizes_reduce_payload_and_restore_native_quality_without_cha
         let h = h.clone();
         let settings = Host::settings(&h.local.lock().unwrap());
         let image = dropped.clone();
+        let layout = *layout;
         async move {
             loop {
-                let _ =
-                    h.publish_accessibility_encoded(image.clone(), source.0, source.1, 0, settings);
+                if !h.publish_accessibility_encoded(image.clone(), source.0, source.1, 0, settings)
+                {
+                    assert_eq!(Host::settings(&h.local.lock().unwrap()).quality, 80);
+                    assert!(h.frames.borrow().is_none(), "pre-stall JPEG was retired");
+                    assert!(h.publish_rgba(
+                        &rgba,
+                        source.0,
+                        source.1,
+                        source.0 as usize * 4,
+                        layout
+                    ));
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
     });
+    tokio::time::timeout(Duration::from_secs(8), producer)
+        .await
+        .expect("ACK stall should retire the old encode before closing the session")
+        .unwrap();
     let fresh = acknowledged_image(viewer, source).await;
-    producer.abort();
     assert!(fresh.meta.sequence > dropped.meta.sequence);
     assert_eq!(fresh.meta.layout, *layout);
+    assert_eq!(
+        (fresh.meta.width, fresh.meta.height),
+        (dropped.meta.width, dropped.meta.height)
+    );
+    assert!(
+        fresh.jpeg.len() < dropped.jpeg.len(),
+        "smaller probe at the same pixel size"
+    );
     assert_eq!(viewer.stable_id(), *original);
     for (index, (viewer, original, edge)) in viewers.iter().enumerate() {
         assert!(viewer.is_open_now());
@@ -654,7 +692,7 @@ async fn delayed_ack_keeps_capture_alive_but_a_stalled_peer_still_expires() {
     target.close().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn four_android_hosts_recover_dropped_windows_without_reconnecting_or_stalling_others() {
     // Use large synthetic, full-color frames, not tiny solid-color images.
     // Two viewers discard both initial frames as a read timeout would. The
@@ -711,6 +749,9 @@ async fn four_android_hosts_recover_dropped_windows_without_reconnecting_or_stal
             let h = h.clone();
             async move { h.run(peer).await }
         }));
+        // Start the timed media workload after this host advertises its
+        // profile. Session discovery/initialization is outside the ACK test.
+        packet(&viewer, b"FSP1").await;
         let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
         counts.push(count.clone());
         tasks.push(tokio::spawn({
@@ -752,6 +793,7 @@ async fn four_android_hosts_recover_dropped_windows_without_reconnecting_or_stal
         let hosts = hosts.clone();
         async move {
             let mut tick = tokio::time::interval(Duration::from_millis(100));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
                 for (h, layout) in &hosts {
@@ -769,7 +811,15 @@ async fn four_android_hosts_recover_dropped_windows_without_reconnecting_or_stal
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "initial frames: {:?}",
+            counts
+                .iter()
+                .map(|n| n.load(Ordering::SeqCst))
+                .collect::<Vec<_>>()
+        )
+    });
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(counts[0].load(Ordering::SeqCst), 2);
     assert_eq!(counts[2].load(Ordering::SeqCst), 2);
