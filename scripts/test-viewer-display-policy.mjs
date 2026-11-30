@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  AndroidAutoResolution,
   ViewerDisplayGate,
   matchRetainedDisplay,
   recoveryStageText,
@@ -18,6 +19,29 @@ const primary = {
   rotation: 0,
 };
 const secondary = { ...primary, id: 2, x: 1920 };
+
+test("Android starts with a smaller picture and raises resolution after stable delivery", () => {
+  const resolution = new AndroidAutoResolution();
+  assert.equal(resolution.observe(11, false, 0), 1280);
+  assert.equal(resolution.observe(11, false, 4000), 1280);
+  assert.equal(resolution.observe(36, true, 4100), 1280);
+  assert.equal(resolution.observe(36, true, 7099), 1280);
+  assert.equal(resolution.observe(36, true, 7100), 2560);
+});
+
+test("high RTT reduces Android resolution immediately and briefly healthy samples cannot undo it", () => {
+  const resolution = new AndroidAutoResolution();
+  assert.equal(resolution.observe(2259, false, 0), 640);
+  assert.equal(resolution.observe(20, true, 500), 640);
+  assert.equal(resolution.observe(1057, true, 5000), 640);
+  assert.equal(resolution.observe(20, true, 5100), 640);
+  resolution.pause();
+  assert.equal(resolution.observe(20, true, 20000), 640);
+  assert.equal(resolution.observe(20, true, 32000), 960);
+  assert.equal(resolution.observe(400, true, 32100), 960);
+  assert.equal(resolution.observe(20, true, 32200), 960);
+  assert.equal(resolution.observe(20, true, 44200), 1280);
+});
 
 test("recovery suppresses the default screen and input through list, request and target frame", () => {
   const gate = new ViewerDisplayGate(secondary, true);

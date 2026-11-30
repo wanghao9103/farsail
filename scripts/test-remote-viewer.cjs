@@ -22,6 +22,7 @@ const fs = require("node:fs");
   const installFixture = (options = {}) => {
     const f = (window.fixture = {
       statusDelay: 0,
+      rttMs: options.startupRtt ?? 23,
       statusInFlight: 0,
       statusMaxInFlight: 0,
       tabs: null,
@@ -252,7 +253,7 @@ const fs = require("node:fs");
                 ? { generation: 1, blocked: true, message: "测试手机 A 暂停控制，直连仍在" }
                 : reportedInput,
               mouse: f.mouse,
-              rtt_ms: 23,
+              rtt_ms: f.rttMs,
               displays:
                 Date.now() < f.hideDisplaysUntil
                   ? []
@@ -3579,14 +3580,14 @@ const fs = require("node:fs");
   );
   assert.deepEqual(errors, []);
   async function testAdaptiveViewports() {
-    // Android retains the source detail up to the transport limit; desktop
-    // sources negotiate against the size of their own independent windows.
+    // A slow Android connection starts at reduced resolution. Healthy Android
+    // connections regain source detail, while desktop follows its window size.
     // A congested native-size first frame must not be required to negotiate a
     // smaller stream. Metadata is already authenticated and carries geometry.
     const startup = await browser.newPage({
       viewport: { width: 640, height: 440 },
     });
-    await startup.addInitScript(installFixture, { viewportStartup: true });
+    await startup.addInitScript(installFixture, { viewportStartup: true, startupRtt: 2259 });
     await startup.goto(
       process.env.UI_URL || "http://127.0.0.1:1420/?viewer=test",
     );
@@ -3608,6 +3609,8 @@ const fs = require("node:fs");
       );
     }
     await startup.getByAltText("远端桌面").waitFor();
+    assert.equal(await startup.evaluate(() => window.fixture.calls
+      .find((call) => call.cmd === "media_viewport")?.args.edge), 640);
     assert.equal(
       await startup.evaluate(
         () =>
@@ -3632,6 +3635,9 @@ const fs = require("node:fs");
         window.fixture.video.viewport_supported = true;
       }, platform);
       await p.waitForFunction(() => window.fixture.video.viewport_edge >= 320);
+      if (platform === "android") {
+        await p.waitForFunction(() => window.fixture.video.viewport_edge === 2560);
+      }
       windows.push(p);
     }
     const edges = await Promise.all(
@@ -3654,6 +3660,9 @@ const fs = require("node:fs");
         edges[i],
       );
     }
+    await windows[1].evaluate(() => { window.fixture.rttMs = 2259; });
+    await windows[1].waitForFunction(() => window.fixture.video.viewport_edge === 640);
+    assert.equal(await windows[2].evaluate(() => window.fixture.video.viewport_edge), 2560);
     await windows[0]
       .getByLabel("画面分辨率")
       .selectOption("2", { force: true });

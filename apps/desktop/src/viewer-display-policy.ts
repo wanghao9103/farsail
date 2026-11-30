@@ -9,6 +9,35 @@ export type RemoteDisplay = {
   rotation: number;
 };
 
+export class AndroidAutoResolution {
+  private limit = 1280;
+  private healthySince: number | undefined;
+  private congested = false;
+
+  observe(rtt: number | null, hasPicture: boolean, now: number): number {
+    if (rtt != null && rtt >= 180) {
+      const ceiling = rtt >= 800 ? 640 : rtt >= 350 ? 960 : 1280;
+      this.limit = Math.min(this.limit, ceiling);
+      this.healthySince = undefined;
+      this.congested = true;
+    } else if (hasPicture && rtt != null && rtt <= 90) {
+      this.healthySince ??= now;
+      if (now - this.healthySince >= (this.congested ? 12000 : 3000)) {
+        const steps = this.congested ? [960, 1280, 1600, 2560] : [2560];
+        this.limit = steps.find((edge) => edge > this.limit) ?? this.limit;
+        this.healthySince = now;
+      }
+    } else {
+      this.healthySince = undefined;
+    }
+    return this.limit;
+  }
+
+  pause(): void {
+    this.healthySince = undefined;
+  }
+}
+
 type DisplayStage =
   | "ready"
   | "waiting_list"

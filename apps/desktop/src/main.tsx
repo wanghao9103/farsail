@@ -30,6 +30,7 @@ import {
   publishViewerNotice,
 } from "./viewer-notice-policy";
 import {
+  AndroidAutoResolution,
   ViewerDisplayGate,
   recoveryStageText,
   dispatchViewerInput,
@@ -3504,6 +3505,7 @@ function Viewer({
   const [profileWanted, setProfileWanted] = useState<number | null>(null);
   const [profilePending, setProfilePending] = useState<number | null>(null);
   const [autoQuality, setAutoQuality] = useState(true);
+  const androidAutoResolution = useRef(new AndroidAutoResolution());
   const qualityRepair = useRef<{ key: string; at: number } | null>(null);
   const [viewportEdge, setViewportEdge] = useState(0);
   const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
@@ -3662,6 +3664,13 @@ function Viewer({
     ? Math.max(selectedDisplay.width, selectedDisplay.height)
     : 0;
   useEffect(() => {
+    androidAutoResolution.current = new AndroidAutoResolution();
+  }, [id, autoQuality]);
+  useEffect(() => {
+    if (!active) {
+      androidAutoResolution.current.pause();
+      return;
+    }
     if (
       !autoQuality ||
       ended ||
@@ -3685,7 +3694,11 @@ function Viewer({
         Math.min(
           2560,
           sourceEdge,
-          android ? sourceEdge : Math.ceil((edge * 1.1) / 64) * 64,
+          android
+            ? androidAutoResolution.current.observe(
+                status.rtt_ms, !!picture, performance.now(),
+              )
+            : Math.ceil((edge * 1.1) / 64) * 64,
         ),
       );
       const renderedEdge = picture ? Math.max(picture.width, picture.height) : 0;
@@ -3706,6 +3719,7 @@ function Viewer({
       : Math.min(edge <= 1280 ? 0 : edge <= 1920 ? 1 : edge <= 2560 ? 2 : 3, maximum);
     if (status.video.profile !== target) requestProfile(target);
   }, [
+    active,
     autoQuality,
     ended,
     displayBusy,
@@ -3722,6 +3736,7 @@ function Viewer({
     status?.video?.max_profile,
     status?.video?.viewport_supported,
     status?.video?.viewport_edge,
+    status,
     profileWanted,
     profilePending,
   ]);
