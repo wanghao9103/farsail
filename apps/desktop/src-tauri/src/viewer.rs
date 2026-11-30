@@ -76,6 +76,7 @@ pub struct Binding {
     cancelled: AtomicBool,
     retrying: AtomicBool,
     attempts: AtomicU32,
+    frameless_recoveries: AtomicU32,
     recovery_allowed: AtomicBool,
     progress: Mutex<RecoveryProgress>,
 }
@@ -164,6 +165,19 @@ impl Binding {
                 status["reason"].as_str(),
                 Some("network_timeout" | "media_timeout" | "lease_expired" | "renewal_failed" | "stalled_peer_stream")
             );
+        if retryable && status["reason"] == "stalled_peer_stream" {
+            match status["received_frames"].as_u64() {
+                Some(0 | 1) => {
+                    self.frameless_recoveries
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                            (count < MAX_RECOVERY_ATTEMPTS).then_some(count + 1)
+                        })
+                        .map_err(|_| "多次重连仍未恢复画面，请从设备列表重新连接".to_owned())?;
+                }
+                Some(_) => self.frameless_recoveries.store(0, Ordering::SeqCst),
+                None => {}
+            }
+        }
         self.begin_recovery(false, retryable)
     }
     fn begin_manual_recovery(&self, status: Result<&Value, &String>) -> Result<(), String> {
@@ -857,6 +871,7 @@ pub async fn viewer_open(
         cancelled: AtomicBool::new(false),
         retrying: AtomicBool::new(false),
         attempts: AtomicU32::new(0),
+        frameless_recoveries: AtomicU32::new(0),
         recovery_allowed: AtomicBool::new(false),
         progress: Mutex::new(RecoveryProgress::default()),
     });
@@ -988,6 +1003,7 @@ pub fn smoke_setup(app: &tauri::AppHandle) -> tauri::Result<()> {
         cancelled: AtomicBool::new(false),
         retrying: AtomicBool::new(false),
         attempts: AtomicU32::new(0),
+        frameless_recoveries: AtomicU32::new(0),
         recovery_allowed: AtomicBool::new(false),
         progress: Mutex::new(RecoveryProgress::default()),
     });
@@ -1026,6 +1042,7 @@ pub fn smoke_setup(app: &tauri::AppHandle) -> tauri::Result<()> {
             cancelled: AtomicBool::new(false),
             retrying: AtomicBool::new(false),
             attempts: AtomicU32::new(0),
+            frameless_recoveries: AtomicU32::new(0),
             recovery_allowed: AtomicBool::new(false),
             progress: Mutex::new(RecoveryProgress::default()),
         });
@@ -1064,6 +1081,7 @@ pub fn smoke_setup(app: &tauri::AppHandle) -> tauri::Result<()> {
             cancelled: AtomicBool::new(false),
             retrying: AtomicBool::new(false),
             attempts: AtomicU32::new(0),
+            frameless_recoveries: AtomicU32::new(0),
             recovery_allowed: AtomicBool::new(false),
             progress: Mutex::new(RecoveryProgress::default()),
         }),
@@ -1416,9 +1434,25 @@ mod tests {
             cancelled: AtomicBool::new(false),
             retrying: AtomicBool::new(false),
             attempts: AtomicU32::new(0),
+            frameless_recoveries: AtomicU32::new(0),
             recovery_allowed: AtomicBool::new(false),
             progress: Mutex::new(RecoveryProgress::default()),
         }
+    }
+
+    #[test]
+    fn automatic_video_recovery_is_bounded_when_new_sessions_do_not_stream() {
+        let binding = binding();
+        let status = json!({"reason":"stalled_peer_stream","retryable":true,"received_frames":0});
+        for _ in 0..MAX_RECOVERY_ATTEMPTS {
+            assert!(binding.begin_automatic_recovery(&status).is_ok());
+            binding.finish_recovery(true, false);
+        }
+        assert!(binding.begin_automatic_recovery(&status).is_err());
+        let streamed = json!({"reason":"stalled_peer_stream","retryable":true,"received_frames":100});
+        assert!(binding.begin_automatic_recovery(&streamed).is_ok());
+        binding.finish_recovery(true, false);
+        assert!(binding.begin_automatic_recovery(&status).is_ok());
     }
     #[test]
     fn transport_close_isolates_five_phone_tabs_and_rejects_stale_session_ids() {

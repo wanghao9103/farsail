@@ -283,9 +283,19 @@ struct StreamStall {
     latest_demand_ms: Option<u64>,
     slow_path_since_ms: Option<u64>,
     last_sample_ms: u64,
+    visible_stall_since: Option<tokio::time::Instant>,
 }
 
 impl StreamStall {
+    fn visible_video_stalled(&mut self, now: tokio::time::Instant, visible: bool) -> bool {
+        if !visible {
+            self.visible_stall_since = None;
+            return false;
+        }
+        let since = *self.visible_stall_since.get_or_insert(now);
+        now.duration_since(since) >= Duration::from_secs(18)
+    }
+
     fn observe(&mut self, now: u64, last_frame: u64, requested: bool, rtt_ms: Option<u64>) -> bool {
         if self.frame_ms != last_frame {
             *self = Self { frame_ms: last_frame, ..Self::default() };
@@ -432,7 +442,8 @@ impl Live {
         let error = self.error.lock().unwrap().clone().unwrap_or_else(|| ended_message(reason).into());
         json!({"id":self.session.id(),"state":"closed","rtt_ms":null,"permission":self.session.permission(),
             "sharing":self.host,"verification_code":self.session.verification_code().ok(),
-            "displays":*self.displays.lock().unwrap(),"error":error,"reason":reason,"retryable":retryable_end(reason)})
+            "displays":*self.displays.lock().unwrap(),"error":error,"reason":reason,"retryable":retryable_end(reason),
+            "received_frames":self.received_frames.load(Ordering::Relaxed)})
     }
 
     fn active(&self) -> bool {
@@ -1639,6 +1650,9 @@ impl RemoteRuntime {
             let mut demand = live.viewer_demand.lock().unwrap();
             if generation > demand.generation {
                 demand.generation = generation;
+                if demand.visible && !active {
+                    live.stream_stall.lock().unwrap().visible_stall_since = None;
+                }
                 demand.visible = active;
                 live.publish_viewer_demand(&demand);
             }
@@ -1872,7 +1886,18 @@ impl RemoteRuntime {
             let demand = live.viewer_demand.lock().unwrap();
             let last = live.last_frame_ms.load(Ordering::Relaxed);
             let mut stall = live.stream_stall.lock().unwrap();
-            if stall.observe(now, last, demand.visible, rtt) && live.active() && live.session.is_open_now() {
+            let slow_path_stalled = stall.observe(now, last, demand.visible, rtt);
+            let visible_stalled = stall.visible_video_stalled(tokio::time::Instant::now(), demand.visible);
+            if (slow_path_stalled || visible_stalled)
+                && live.active()
+                && live.session.is_open_now()
+                && live.last_frame_ms.load(Ordering::Relaxed) == last
+            {
+                self.trace_session(&live, "video_recovery_timeout", Some(if visible_stalled {
+                    "visible_without_new_frame"
+                } else {
+                    "slow_path_without_new_frame"
+                }));
                 live.session.close_with_reason("stalled_peer_stream");
             }
         }
@@ -2154,6 +2179,26 @@ impl RemoteRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_android_stall_recovers_on_a_healthy_path_even_without_a_first_frame() {
+        let start = tokio::time::Instant::now();
+        for last_frame in [0, 1_000] {
+            let mut stall = StreamStall::default();
+            for elapsed in [0, 5, 10, 15, 18] {
+                assert!(!stall.observe(1_200 + elapsed * 1_000, last_frame, true, Some(14)));
+                assert_eq!(
+                    stall.visible_video_stalled(start + Duration::from_secs(elapsed), true),
+                    elapsed == 18,
+                );
+            }
+            assert!(!stall.visible_video_stalled(start + Duration::from_secs(20), false));
+            assert!(!stall.visible_video_stalled(start + Duration::from_secs(40), true));
+            stall.observe(42_000, 41_999, true, Some(14));
+            assert!(!stall.visible_video_stalled(start + Duration::from_secs(57), true));
+            assert!(!stall.visible_video_stalled(start + Duration::from_secs(58), true));
+        }
+    }
 
     #[test]
     fn intermittent_demand_detects_a_stall_before_peer_close() {
