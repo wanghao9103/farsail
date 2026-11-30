@@ -424,6 +424,7 @@ struct Live {
     clipboard_reply: StdMutex<Option<ClipboardReply>>,
     clipboard_target: StdMutex<Option<(u64, farsail_windows::ForegroundWindow)>>,
     received_frames: AtomicU64,
+    accepted_frames: AtomicU64,
     delivered_frames: AtomicU64,
     video_demand: watch::Sender<StreamDemand>,
     viewer_demand: StdMutex<ViewerDemand>,
@@ -443,7 +444,7 @@ impl Live {
         json!({"id":self.session.id(),"state":"closed","rtt_ms":null,"permission":self.session.permission(),
             "sharing":self.host,"verification_code":self.session.verification_code().ok(),
             "displays":*self.displays.lock().unwrap(),"error":error,"reason":reason,"retryable":retryable_end(reason),
-            "received_frames":self.received_frames.load(Ordering::Relaxed)})
+            "accepted_frames":self.accepted_frames.load(Ordering::Relaxed)})
     }
 
     fn active(&self) -> bool {
@@ -740,6 +741,7 @@ impl RemoteRuntime {
             clipboard_reply: StdMutex::new(None),
             clipboard_target: StdMutex::new(None),
             received_frames: AtomicU64::new(0),
+            accepted_frames: AtomicU64::new(0),
             delivered_frames: AtomicU64::new(0),
             video_demand: watch::channel(StreamDemand::default()).0,
             viewer_demand: StdMutex::new(ViewerDemand {
@@ -779,14 +781,7 @@ impl RemoteRuntime {
             let status = live.closed_status();
             owner.trace_session(&live, "closed", status["reason"].as_str());
             live.session.close();
-            let mut finished = owner.finished.lock().await;
-            if finished.len() >= 32
-                && let Some(old) = finished.keys().next().cloned()
-            {
-                finished.remove(&old);
-            }
-            finished.insert(live.session.id().into(), status);
-            drop(finished);
+            owner.remember_closed(live.session.id(), status).await;
             let mut sessions = owner.sessions.lock().await;
             if sessions
                 .get(live.session.id())
@@ -1605,6 +1600,7 @@ impl RemoteRuntime {
                     last_sequence = image.meta.sequence;
                     sender.send_modify(|value| {
                         *value = Some(frame.bytes);
+                        live.accepted_frames.fetch_add(1, Ordering::Relaxed);
                         live.last_frame_ms.store(trace_time_ms(), Ordering::Relaxed);
                     });
                 }
@@ -2127,16 +2123,28 @@ impl RemoteRuntime {
         })?
     }
     pub async fn stop(&self, id: &str) {
-        let live = self.sessions.lock().await.remove(id);
-        if let Some(live) = live {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(live) = sessions.get(id) {
             live.session.close_with_reason("stopped");
             live.alive.store(false, Ordering::SeqCst);
             if let Err(e) = live.input.lock().unwrap().release_all() {
                 *live.error.lock().unwrap() = Some(format!("input cleanup incomplete: {e}"));
             }
-            live.session.close();
+            self.remember_closed(id, live.closed_status()).await;
+            sessions.remove(id);
         }
+        drop(sessions);
         let _ = self.client.close_transport_session(id).await;
+    }
+
+    async fn remember_closed(&self, id: &str, status: Value) {
+        let mut finished = self.finished.lock().await;
+        if finished.len() >= 32 && !finished.contains_key(id)
+            && let Some(old) = finished.keys().next().cloned()
+        {
+            finished.remove(&old);
+        }
+        finished.insert(id.into(), status);
     }
     pub async fn stop_hosts(&self) {
         let ids: Vec<_> = self
@@ -2576,6 +2584,66 @@ mod tests {
         drop(frames);
         sender.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn frozen_android_session_reopens_for_same_peer_and_delivers_new_frames() {
+        let (source, peer, viewer_endpoint, host_endpoint) = media_pair(172).await;
+        let (hidden, hidden_peer, _other_viewer, _other_host) =
+            open_media_pair(174, "hidden-phone").await;
+        let directory = tempfile::tempdir().unwrap();
+        let store = farsail_client::WindowsStore::new(directory.path().into()).unwrap();
+        let client = Arc::new(NativeClient::new(Arc::new(store)).unwrap());
+        let runtime = RemoteRuntime::new(client.clone(), NativeFiles::new(client));
+        for (viewer, host) in [(&source, &peer), (&hidden, &hidden_peer)] {
+            runtime.attach(viewer.clone(), false).await;
+            host.send(Frame { channel: Channel::Media, bytes: b"FSH1android".to_vec() }).await.unwrap();
+            host.send(Frame { channel: Channel::Media, bytes: synthetic_media(7) }).await.unwrap();
+            let bytes = runtime.next_frame(viewer.id(), 0).await.unwrap();
+            assert_eq!(JpegFrame::from_wire(&bytes).unwrap().meta.sequence, 7);
+        }
+        runtime.visibility(hidden.id(), 10, false).await;
+        // Retransmitted images must neither clear the stall nor replenish
+        // the replacement session's automatic recovery budget.
+        for _ in 0..2 {
+            peer.send(Frame { channel: Channel::Media, bytes: synthetic_media(7) }).await.unwrap();
+        }
+        let stalled = tokio::time::timeout(Duration::from_secs(23), async {
+            loop {
+                let status = runtime.status(source.id()).await.unwrap();
+                if status["state"] == "closed" {
+                    break status;
+                }
+                assert_eq!(status["state"], "direct");
+                assert_ne!(runtime.status(hidden.id()).await.unwrap()["state"], "closed");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }).await.expect("healthy transport must close when requested video stops");
+        assert_eq!(stalled["reason"], "stalled_peer_stream");
+        assert_eq!(stalled["retryable"], true);
+        assert_eq!(stalled["accepted_frames"], 1);
+        assert!(runtime.next_frame(source.id(), 0).await.is_err());
+        assert!(hidden.is_open_now());
+
+        let (fresh, fresh_peer) = connect_media_pair(&viewer_endpoint, &host_endpoint, "new-grant-for-same-phone").await;
+        assert_ne!(fresh.id(), source.id());
+        runtime.attach(fresh.clone(), false).await;
+        fresh_peer.send(Frame { channel: Channel::Media, bytes: b"FSH1android".to_vec() }).await.unwrap();
+        fresh_peer.send(Frame { channel: Channel::Media, bytes: synthetic_media(1) }).await.unwrap();
+        let bytes = runtime.next_frame(fresh.id(), 0).await.unwrap();
+        assert_eq!(JpegFrame::from_wire(&bytes).unwrap().meta.sequence, 1);
+        assert_ne!(runtime.status(fresh.id()).await.unwrap()["state"], "closed");
+
+        runtime.stop(fresh.id()).await;
+        let stopped = runtime.status(fresh.id()).await.unwrap();
+        assert_eq!(stopped["reason"], "stopped");
+        assert_eq!(stopped["retryable"], false);
+        assert!(hidden.is_open_now());
+        hidden_peer.close_with_reason("authorization_failed");
+        tokio::time::timeout(Duration::from_secs(3), hidden.wait_closed()).await.unwrap();
+        let revoked = runtime.status(hidden.id()).await.unwrap();
+        assert_eq!(revoked["reason"], "authorization_failed");
+        assert_eq!(revoked["retryable"], false);
+    }
     struct InputAuthority {
         source: iroh::EndpointId,
         target: iroh::EndpointId,
@@ -2614,11 +2682,27 @@ mod tests {
         farsail_transport::Transport,
         farsail_transport::Transport,
     ) {
+        open_media_pair(key, "media-window-test").await
+    }
+
+    async fn open_media_pair(
+        key: u8,
+        id: &str,
+    ) -> (Session, Session, farsail_transport::Transport, farsail_transport::Transport) {
         use farsail_transport::{Config, Transport};
         let viewer = Transport::bind([key; 32], Config::default()).await.unwrap();
         let host = Transport::bind([key + 1; 32], Config::default())
             .await
             .unwrap();
+        let (source, target) = connect_media_pair(&viewer, &host, id).await;
+        (source, target, viewer, host)
+    }
+
+    async fn connect_media_pair(
+        viewer: &farsail_transport::Transport,
+        host: &farsail_transport::Transport,
+        id: &str,
+    ) -> (Session, Session) {
         let authority = Arc::new(InputAuthority {
             source: viewer.id(),
             target: host.id(),
@@ -2631,13 +2715,13 @@ mod tests {
         let source = viewer
             .connect(
                 host.addr(),
-                "media-window-test",
+                id,
                 RemotePermission::Control,
                 authority,
             )
             .await
             .unwrap();
-        (source, accepting.await.unwrap(), viewer, host)
+        (source, accepting.await.unwrap())
     }
 
     fn synthetic_media(sequence: u64) -> Vec<u8> {

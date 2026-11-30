@@ -166,7 +166,7 @@ impl Binding {
                 Some("network_timeout" | "media_timeout" | "lease_expired" | "renewal_failed" | "stalled_peer_stream")
             );
         if retryable && status["reason"] == "stalled_peer_stream" {
-            match status["received_frames"].as_u64() {
+            match status["accepted_frames"].as_u64() {
                 Some(0 | 1) => {
                     self.frameless_recoveries
                         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
@@ -1443,13 +1443,13 @@ mod tests {
     #[test]
     fn automatic_video_recovery_is_bounded_when_new_sessions_do_not_stream() {
         let binding = binding();
-        let status = json!({"reason":"stalled_peer_stream","retryable":true,"received_frames":0});
+        let status = json!({"reason":"stalled_peer_stream","retryable":true,"accepted_frames":0});
         for _ in 0..MAX_RECOVERY_ATTEMPTS {
             assert!(binding.begin_automatic_recovery(&status).is_ok());
             binding.finish_recovery(true, false);
         }
         assert!(binding.begin_automatic_recovery(&status).is_err());
-        let streamed = json!({"reason":"stalled_peer_stream","retryable":true,"received_frames":100});
+        let streamed = json!({"reason":"stalled_peer_stream","retryable":true,"accepted_frames":100});
         assert!(binding.begin_automatic_recovery(&streamed).is_ok());
         binding.finish_recovery(true, false);
         assert!(binding.begin_automatic_recovery(&status).is_ok());
