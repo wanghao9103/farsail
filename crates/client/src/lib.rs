@@ -52,6 +52,9 @@ enum TransportCleanup {
 
 impl TransportCleanup {
     fn for_closed_session(permission: RemotePermission, reason: &str) -> Self {
+        if permission == RemotePermission::Control && reason == "input_queue_timeout" {
+            return Self::EndTransport;
+        }
         if matches!(permission, RemotePermission::View | RemotePermission::Control)
             && matches!(
                 reason,
@@ -2334,6 +2337,13 @@ mod tests {
     fn transport_cleanup_requires_a_known_screen_timeout() {
         use TransportCleanup::{EndTransport, Revoke};
 
+        for (permission, expected) in [
+            (RemotePermission::Control, EndTransport),
+            (RemotePermission::View, Revoke),
+            (RemotePermission::Files, Revoke),
+        ] {
+            assert_eq!(TransportCleanup::for_closed_session(permission, "input_queue_timeout"), expected);
+        }
         for reason in [
             "timeout",
             "network_timeout",
@@ -2402,6 +2412,9 @@ mod tests {
         let cases = [
             (
                 "screen", RemotePermission::Control, "media_timeout", &["transport-end"][..], "device-proof",
+            ),
+            (
+                "input-queue", RemotePermission::Control, "input_queue_timeout", &["transport-end"][..], "user-proof",
             ),
             (
                 "legacy", RemotePermission::View, "lease_expired", &["transport-end", "revoke"][..], "user-proof",

@@ -386,15 +386,16 @@ const fs = require("node:fs");
     };
   };
   await page.addInitScript(installFixture);
-  for (const recoveryReason of ["lease_expired", "renewal_failed", "stalled_peer_stream"]) {
+  for (const recoveryReason of ["lease_expired", "renewal_failed", "stalled_peer_stream", "input_queue_timeout"]) {
     const recoveryPage = await browser.newPage();
     await recoveryPage.addInitScript(installFixture, { recoveryReason });
     await recoveryPage.goto(process.env.UI_URL || "http://127.0.0.1:1420/?viewer=test");
     await recoveryPage.waitForFunction(() => window.fixture.calls.some(c =>
       c.cmd === "remote_status" && c.args.id === "session-D"));
-    await recoveryPage.evaluate(() => {
+    const failureStart = await recoveryPage.evaluate(() => {
       window.fixture.reconnectSuccess = true;
       window.fixture.endedSession = "session-D";
+      return window.fixture.calls.length;
     });
     await recoveryPage.waitForFunction(() => window.fixture.calls.some(c =>
       c.cmd === "remote_status" && c.args.id === "recovered"));
@@ -411,6 +412,17 @@ const fs = require("node:fs");
     assert.equal(result.selected, "phone-E");
     assert.deepEqual(result.requests, [{ manual: false, instance: "phone-D" }]);
     assert.equal(result.opened, false);
+    if (recoveryReason === "input_queue_timeout") {
+      // Background tabs poll their original sessions; the selected E keeps reading media.
+      await recoveryPage.waitForFunction(start => {
+        const calls = window.fixture.calls.slice(start);
+        return ["A", "B", "C", "E"].every(letter => calls.some(c =>
+          c.cmd === "remote_status" && c.args.id === "session-" + letter)) &&
+          calls.some(c => c.cmd === "media_next" && c.args.id === "session-E");
+      }, failureStart);
+      assert.equal(await recoveryPage.evaluate(() => window.fixture.calls.some(c =>
+        c.cmd === "transport_close" || c.cmd === "viewer_close_tab")), false);
+    }
     // Recovery already completed while D was hidden. Select it only to verify its fresh pixels.
     await recoveryPage.keyboard.press("Control+4");
     await recoveryPage.waitForFunction(() => {
@@ -433,7 +445,7 @@ const fs = require("node:fs");
   }
   if (process.env.UI_ONLY_LEASE_EXPIRY === "1") {
     await browser.close();
-    console.log("PASS lease expiry, renewal failure and stalled stream: fourth tab automatically restored, fresh pixels, five stable slots, no retry after revocation");
+    console.log("PASS lease expiry, renewal failure, stalled stream and input queue timeout: fourth tab automatically restored, fresh pixels, five stable slots, no retry after revocation");
     return;
   }
   const isolated = await browser.newPage();
@@ -2012,12 +2024,16 @@ const fs = require("node:fs");
     "authorization_failed",
     "revoked",
     "input_failed",
+    "input_queue_timeout", // Without native confirmation that this is recoverable.
     "stopped",
   ]) {
     await load();
     await page.evaluate((reason) => {
       window.fixture.closed = true;
       window.fixture.endReason = reason;
+      // Only a locally identified recoverable cause may resume automatically.
+      // Even an erroneous retryable flag must not undo an explicit stop.
+      if (reason === "stopped") window.fixture.retryable = true;
     }, reason);
     await page.getByText("连接已结束", { exact: true }).waitFor();
     assert.equal(

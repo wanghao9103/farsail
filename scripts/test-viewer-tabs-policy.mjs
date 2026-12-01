@@ -4,7 +4,7 @@ import test from "node:test";
 import { automaticViewerRecovery, manualViewerRecovery, ViewerTabsController } from "../apps/desktop/src/viewer-tabs-policy.ts";
 
 test("only a recognized retryable native status can automatically request a new session", () => {
-  for (const reason of ["stalled_peer_stream", "lease_expired", "renewal_failed", "media_timeout", "network_timeout"]) {
+  for (const reason of ["stalled_peer_stream", "lease_expired", "renewal_failed", "media_timeout", "network_timeout", "input_queue_timeout"]) {
     assert(automaticViewerRecovery({ state: "closed", reason, retryable: true }));
     assert(!automaticViewerRecovery({ state: "direct", reason, retryable: true }));
     assert(!automaticViewerRecovery({ state: "closed", reason, retryable: false }));

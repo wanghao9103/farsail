@@ -268,6 +268,7 @@ fn ended_message(reason: &str) -> &'static str {
         "renewal_failed" => "原连接授权未能续期，正在核对原授权并重新申请连接。",
         "input_failed" => "被控端无法执行输入；请检查窗口权限、UAC 或桌面切换",
         "input_sequence" => "输入消息缺失或顺序异常，会话已安全结束",
+        "input_queue_timeout" => "本机输入队列拥塞，正在核对原设备授权并重新连接。",
         "capture_failed" => "被控端屏幕采集中断，请重试连接",
         "stopped" => "会话已结束，画面与输入已停止",
         _ => "对方已结束连接或授权失效，画面与输入已停止",
@@ -275,7 +276,7 @@ fn ended_message(reason: &str) -> &'static str {
 }
 fn retryable_end(reason: &str) -> bool {
     matches!(reason,
-        "network_timeout" | "media_timeout" | "lease_expired" | "renewal_failed" | "stalled_peer_stream")
+        "network_timeout" | "media_timeout" | "lease_expired" | "renewal_failed" | "stalled_peer_stream" | "input_queue_timeout")
 }
 
 #[derive(Default)]
@@ -2100,8 +2101,14 @@ impl RemoteRuntime {
                     // number of waiters and the age of accumulated input.
                     let overflow = |detail| {
                         self.trace.input_send_failed(&live, detail);
-                        live.session.close();
-                        "input queue full; session stopped".to_string()
+                        if matches!(detail, "queue_wait_timeout" | "queue_waiters_full")
+                            && live.session.close_for_input_queue_timeout()
+                        {
+                            "input queue full; session stopped".to_string()
+                        } else {
+                            live.session.close();
+                            "会话已结束，输入已停止".to_string()
+                        }
                     };
                     let _waiting = live.input_waiters.try_acquire()
                         .map_err(|_| overflow("queue_waiters_full"))?;
@@ -3071,12 +3078,29 @@ mod tests {
         let result = runtime.input(id, None, None).await;
         assert_eq!(result.unwrap_err(), "input queue full; session stopped");
         assert!(!source.is_open_now());
+        assert_eq!(live.closed_status()["reason"], "input_queue_timeout");
+        assert_eq!(live.closed_status()["retryable"], true);
         assert_eq!(live.send_sequence.load(Ordering::SeqCst), 3);
         let event = events.try_iter().find(|e| e["event"] == "input_send_failed").unwrap();
         assert_eq!(event["detail"], "queue_wait_timeout");
         assert!(event.as_object().unwrap().keys().all(|key| matches!(
             key.as_str(), "at_ms" | "event" | "session" | "connection" | "host" | "detail"
         )));
+    }
+
+    #[tokio::test]
+    async fn queue_timeout_classification_cannot_replace_peer_stop_or_revocation() {
+        for reason in ["stopped", "authorization_failed", "input_sequence"] {
+            let (source, peer, _viewer, _host) = media_pair(181).await;
+            assert!(!peer.close_for_input_queue_timeout());
+            assert!(peer.is_open_now());
+            peer.close_with_reason(reason);
+            tokio::time::timeout(Duration::from_secs(3), source.wait_closed()).await.unwrap();
+            assert!(!source.close_for_input_queue_timeout());
+            source.close();
+            assert_eq!(source.end_reason(), reason);
+            assert!(!retryable_end(source.end_reason()));
+        }
     }
 
     #[tokio::test]

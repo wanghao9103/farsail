@@ -128,7 +128,7 @@ impl Binding {
     }
     fn recheck_prior_grant(status: &Value) -> bool {
         matches!(status["reason"].as_str(),
-            Some("lease_expired" | "renewal_failed" | "stalled_peer_stream" | "session_ended"))
+            Some("lease_expired" | "renewal_failed" | "stalled_peer_stream" | "input_queue_timeout" | "session_ended"))
     }
     fn same_client(&self, state: &Value) -> bool {
         state["signedIn"] == true
@@ -163,7 +163,7 @@ impl Binding {
         let retryable = status["retryable"] == true
             && matches!(
                 status["reason"].as_str(),
-                Some("network_timeout" | "media_timeout" | "lease_expired" | "renewal_failed" | "stalled_peer_stream")
+                Some("network_timeout" | "media_timeout" | "lease_expired" | "renewal_failed" | "stalled_peer_stream" | "input_queue_timeout")
             );
         if retryable && status["reason"] == "stalled_peer_stream" {
             match status["accepted_frames"].as_u64() {
@@ -1792,6 +1792,9 @@ mod tests {
             "target_device_id":"target", "permission":"control", "grant_expires_at":"prior deadline",
             "state":"expired"});
         assert!(binding.permits_fresh_request("old", &row, &user));
+        let queue = json!({"reason":"input_queue_timeout","retryable":true});
+        assert!(Binding::recheck_prior_grant(&queue));
+        binding.begin_automatic_recovery(&queue).unwrap();
         for (field, value) in [
             ("state",json!("revoked")), ("state",json!("rejected")), ("state",json!("pending")),
             ("requester_id",json!("another user")), ("source_device_id",json!("another computer")),

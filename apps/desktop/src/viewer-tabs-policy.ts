@@ -105,7 +105,7 @@ export function automaticViewerRecovery(status?: EndedViewer): boolean {
   return (
     status?.state === "closed" &&
     status.retryable === true &&
-    ["network_timeout", "media_timeout", "lease_expired", "renewal_failed", "stalled_peer_stream"].includes(
+    ["network_timeout", "media_timeout", "lease_expired", "renewal_failed", "stalled_peer_stream", "input_queue_timeout"].includes(
       status.reason ?? "",
     )
   );

@@ -740,6 +740,24 @@ impl Session {
         let reason = self.close_cause();
         self.close_with_reason(reason);
     }
+    /// Only the controller can classify its own full input queue. An already
+    /// ended connection keeps its original local or peer cause.
+    pub fn close_for_input_queue_timeout(&self) -> bool {
+        let mut reason = self.end_reason.lock().unwrap();
+        if reason.is_some()
+            || self.permission != RemotePermission::Control
+            || self.conn.remote_id() != self.target
+            || !self.is_open_now()
+        {
+            return false;
+        }
+        *reason = Some("input_queue_timeout");
+        self.closed.store(true, Ordering::SeqCst);
+        // Older hosts understand a transport timeout and clean up its grant.
+        // Never infer local queue saturation from a peer-provided reason.
+        self.conn.close(0u32.into(), b"timeout");
+        true
+    }
     pub fn close_with_reason(&self, reason: &'static str) {
         let mut saved = self.end_reason.lock().unwrap();
         let reason = *saved.get_or_insert(reason);
@@ -2364,6 +2382,7 @@ mod tests {
             (1, &b"closed"[..], "session_ended", false),
             (0, &b"invalid_media_ack"[..], "invalid_media_ack", false),
             (0, &b"stopped"[..], "stopped", false),
+            (0, &b"input_queue_timeout"[..], "session_ended", false),
             (0, &b"unknown_reason"[..], "session_ended", false),
         ] {
             let (source, target, auth) = pair().await;
