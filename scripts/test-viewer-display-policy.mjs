@@ -140,7 +140,7 @@ test("screen choices cannot overlap a request or an unconfirmed target frame", (
 });
 test("late input rejection cannot cancel recovery or a subsequent display selection", async () => {
   let epoch = 1;
-  let closeCalls = 0;
+  let recoveryCalls = 0;
   let reject;
   const queued = dispatchViewerInput(
     () =>
@@ -148,21 +148,21 @@ test("late input rejection cannot cancel recovery or a subsequent display select
         reject = failed;
       }),
     () => epoch === 1,
-    () => closeCalls++,
+    () => recoveryCalls++,
   );
   epoch = 2;
   reject(new Error("old transport closed"));
   await queued;
-  assert.equal(closeCalls, 0);
+  assert.equal(recoveryCalls, 0);
   await dispatchViewerInput(
     () => Promise.reject(new Error("current error")),
     () => true,
-    () => closeCalls++,
+    () => recoveryCalls++,
   );
   assert.equal(
-    closeCalls,
+    recoveryCalls,
     1,
-    "current failures still stop the affected session",
+    "current failures reach the affected viewer's input recovery handler",
   );
 });
 test("unmounted input leases suppress queued dispatch and delayed failure delivery", async () => {
@@ -176,7 +176,7 @@ test("unmounted input leases suppress queued dispatch and delayed failure delive
         reject = failed;
       }),
     () => active,
-    () => assert.fail("stopped component cannot close the successor"),
+    () => assert.fail("unmounted component cannot reset its successor's input"),
   );
   active = false;
   reject(new Error("late IPC error"));

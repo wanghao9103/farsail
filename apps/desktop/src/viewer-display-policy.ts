@@ -179,8 +179,8 @@ export class ViewerDisplayGate {
   }
 }
 
-// Both queue entry and rejection delivery belong to the same live input
-// epoch. A delayed failure must not close a session already being recovered.
+// Both dispatch and failure handling belong to the same input epoch. A late
+// failure from an old gesture must not release input on its successor.
 export async function dispatchViewerInput(
   send: () => Promise<unknown>,
   current: () => boolean,

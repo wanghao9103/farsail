@@ -3432,6 +3432,8 @@ function Viewer({
   const url = useRef<string | null>(null);
   const inputQueue = useRef<Promise<unknown>>(Promise.resolve());
   const inputPending = useRef(0);
+  const inputRelease = useRef<{ running: boolean } | null>(null);
+  const [syncingInput, setSyncingInput] = useState(false);
   const lastMove = useRef(0);
   const [ended, setEnded] = useState(false);
   const [fileBusy, setFileBusy] = useState(false);
@@ -3745,6 +3747,7 @@ function Viewer({
     active &&
     !ended &&
     !inputBlocked &&
+    !syncingInput &&
     !fileBusy &&
     !displayBusy &&
     !!picture &&
@@ -3752,22 +3755,46 @@ function Viewer({
     status?.permission === "control";
   const controlRef = useRef(control);
   controlRef.current = control;
+  const retryInputRelease = () => {
+    const release = inputRelease.current;
+    const lease = viewerLease.current;
+    if (!release || release.running || !lease.active || !permissionRef.current) return;
+    release.running = true;
+    // A down event may already be in flight. Release only after it settles,
+    // on the same session; no ordinary input may overtake this barrier.
+    inputQueue.current = inputQueue.current.catch(() => {}).then(async () => {
+      try {
+        if (!lease.active || !permissionRef.current || inputRelease.current !== release) return;
+        await invoke("remote_input", { id, input: null });
+        if (lease.active && inputRelease.current === release) {
+          inputRelease.current = null;
+          setSyncingInput(false);
+        }
+      } catch {
+        // A healthy status poll retries this idempotent release. Only the
+        // transport status can establish that reconnection is necessary.
+      } finally {
+        release.running = false;
+      }
+    });
+  };
+  const resyncInput = () => {
+    generation.current++;
+    controlRef.current = false;
+    inputRelease.current ??= { running: false };
+    setSyncingInput(true);
+    clearPointer();
+    retryInputRelease();
+  };
   const send = (input: Record<string, unknown> | null) => {
-    if (!controlRef.current || !displayGate.current.canControl()) return;
+    if (!controlRef.current || inputRelease.current || !displayGate.current.canControl()) return;
     if (input?.kind === "move") {
       if (performance.now() - lastMove.current < 30 || inputPending.current > 0)
         return;
       lastMove.current = performance.now();
     }
     if (inputPending.current >= 16) {
-      setProblem("输入队列过长，请停止并重新连接");
-      stopMedia();
-      displayGate.current.stop();
-      generation.current++;
-      controlRef.current = false;
-      setEnded(true);
-      setPicture(null);
-      void invoke("transport_close", { id }).catch(() => {});
+      resyncInput();
       return;
     }
     const epoch = generation.current;
@@ -3788,16 +3815,7 @@ function Viewer({
             epoch === generation.current &&
             controlRef.current &&
             displayGate.current.canControl(),
-          (e) => {
-            stopMedia();
-            displayGate.current.stop();
-            generation.current++;
-            controlRef.current = false;
-            setEnded(true);
-            setPicture(null);
-            setProblem(errorText(e));
-            void invoke("transport_close", { id }).catch(() => {});
-          },
+          resyncInput,
         ),
       )
       .finally(() => {
@@ -4152,6 +4170,7 @@ function Viewer({
             inputBlockedRef.current = s.input?.blocked ?? false;
             setStatus(s);
             if (s.state === "closed") finish(s);
+            else if (s.permission === "control") retryInputRelease();
           }
         })
         .catch((e) => {
@@ -4428,6 +4447,8 @@ function Viewer({
                 ? "已断开"
                 : inputBlocked
                   ? "控制已暂停"
+                  : syncingInput
+                    ? "正在同步输入…"
                   : `${pathLabel(status?.state, status?.discovery)} · ${status?.rtt_ms ?? "—"} 毫秒`}
           </span>
           <div

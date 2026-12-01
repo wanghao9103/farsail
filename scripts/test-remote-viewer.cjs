@@ -678,7 +678,7 @@ const fs = require("node:fs");
   );
   assert.deepEqual(geometryErrors, []);
   await geometryPage.close();
-  // A terminal local error must fence a decode that outlives native close IPC.
+  // Exercise the mounted viewer's real queue, including a release that itself fails.
   const failedPage = await browser.newPage();
   const failedPageErrors = [];
   failedPage.on("pageerror", (error) => failedPageErrors.push(error.message));
@@ -705,21 +705,63 @@ const fs = require("node:fs");
     };
     const invoke = window.__TAURI_INTERNALS__.invoke;
     window.__TAURI_INTERNALS__.invoke = (cmd, args = {}) => {
-      if (cmd === "remote_input" && args.input?.kind === "key")
+      if (cmd === "remote_input" && args.input?.kind === "key" && !fixture.keyFailed) {
+        fixture.keyFailed = true;
         return Promise.reject(Error("synthetic input transport failure"));
-      if (cmd === "transport_close") {
-        fixture.closeHeld = true;
-        return new Promise(() => {});
+      }
+      if (cmd === "remote_input" && args.input === null && fixture.keyFailed) {
+        fixture.releaseAttempts = (fixture.releaseAttempts ?? 0) + 1;
+        if (fixture.releaseAttempts === 1) return Promise.reject(Error("synthetic busy input"));
       }
       return invoke(cmd, args);
     };
   });
   await failedPage.waitForFunction(() => !!window.fixture.releaseDecode);
   await failedPage.keyboard.press("j");
+  await failedPage.waitForFunction(() => window.fixture.releaseAttempts === 2 &&
+    !document.querySelector(".viewer-title-status")?.textContent.includes("正在同步输入"));
+  assert.equal(await failedPage.getByAltText("远端桌面").count(), 1);
+  await failedPage.keyboard.press("k");
+  await failedPage.waitForFunction(() => window.fixture.calls.some(call =>
+    call.cmd === "remote_input" && call.args.input?.vk === 75 && call.args.input.down === false));
+
+  // Hold one DOWN at native IPC, then fill the sixteen-entry JS queue.
+  const burstStart = await failedPage.evaluate(() => {
+    window.fixture.delay = true;
+    return window.fixture.calls.length;
+  });
+  await failedPage.keyboard.down("l");
+  await failedPage.waitForFunction(() => !!window.fixture.release);
+  await failedPage.evaluate(() => {
+    const screen = document.querySelector(".remote-screen");
+    for (let i = 0; i < 22; i++) {
+      screen.dispatchEvent(new KeyboardEvent(i % 2 ? "keyup" : "keydown",
+        { key: "m", code: "KeyM", keyCode: 77, bubbles: true, cancelable: true }));
+    }
+  });
+  await failedPage.getByText("正在同步输入…", { exact: true }).waitFor();
+  assert.equal(await failedPage.evaluate(() => window.fixture.releaseAttempts), 2,
+    "release must not overtake the in-flight DOWN");
+  await failedPage.keyboard.up("l");
+  await failedPage.evaluate(() => window.fixture.release());
+  await failedPage.waitForFunction(() => window.fixture.releaseAttempts === 3 &&
+    !document.querySelector(".viewer-title-status")?.textContent.includes("正在同步输入"));
+  const burst = await failedPage.evaluate(start => window.fixture.calls.slice(start)
+    .filter(c => c.cmd === "remote_input").map(c => c.args.input), burstStart);
+  assert.equal(burst.length, 2);
+  assert.equal(burst[0].vk, 76);
+  assert.equal(burst[0].down, true);
+  assert.equal(burst[1], null);
+  await failedPage.keyboard.press("n");
+  await failedPage.waitForFunction(() => window.fixture.calls.some(call =>
+    call.cmd === "remote_input" && call.args.input?.vk === 78 && call.args.input.down === false));
+  assert.equal(await failedPage.evaluate(() => window.fixture.calls
+    .some(c => ["transport_close", "viewer_reconnect"].includes(c.cmd))), false);
+
+  // A subsequently confirmed terminal status must still fence pending decodes.
+  await failedPage.evaluate(() => { window.fixture.closed = true; window.fixture.endReason = "stopped"; });
   await failedPage.waitForFunction(
-    () =>
-      window.fixture.closeHeld &&
-      !document.querySelector('img[alt="远端桌面"]'),
+    () => !document.querySelector('img[alt="远端桌面"]'),
   );
   assert(
     await failedPage.evaluate(() =>

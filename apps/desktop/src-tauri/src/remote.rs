@@ -53,6 +53,11 @@ impl ConnectionTrace {
             *self.0.lock().unwrap() = Some(sender);
         }
     }
+    fn input_send_failed(&self, live: &Live, detail: &'static str) {
+        self.record(json!({"at_ms":trace_time_ms(),"event":"input_send_failed",
+            "session":live.session.id(),"connection":live.session.stable_id(),
+            "host":live.host,"detail":detail}));
+    }
     fn record(&self, entry: Value) {
         if let Some(sender) = self.0.lock().unwrap().as_ref() {
             let _ = sender.try_send(entry);
@@ -416,6 +421,7 @@ struct Live {
     send_sequence: AtomicU64,
     send_lock: Arc<Mutex<()>>,
     send_permits: Semaphore,
+    input_waiters: Semaphore,
     auto_resume_sending: AtomicBool,
     file_supported: AtomicBool,
     peer_android: AtomicBool,
@@ -733,6 +739,7 @@ impl RemoteRuntime {
             send_sequence: AtomicU64::new(0),
             send_lock: Arc::new(Mutex::new(())),
             send_permits: Semaphore::new(32),
+            input_waiters: Semaphore::new(4),
             auto_resume_sending: AtomicBool::new(false),
             file_supported: AtomicBool::new(false),
             peer_android: AtomicBool::new(false),
@@ -2074,20 +2081,37 @@ impl RemoteRuntime {
         if payload.len() + 12 > 1024 {
             return Err("input too large".into());
         }
-        let _permit = match live.send_permits.try_acquire() {
-            Ok(permit) => permit,
-            Err(_) => {
-                live.session.close();
-                return Err("input queue full; session stopped".into());
-            }
-        };
-        let send_guard = if is_move {
-            match Arc::clone(&live.send_lock).try_lock_owned() {
-                Ok(guard) => guard,
-                Err(_) => return Ok(()),
-            }
+        // Pointer motion is coalescible. Button transitions and control resets
+        // must survive a transient burst without consuming a sequence early.
+        let (_permit, send_guard) = if is_move {
+            let Ok(guard) = Arc::clone(&live.send_lock).try_lock_owned() else {
+                return Ok(());
+            };
+            let Ok(permit) = live.send_permits.try_acquire() else {
+                return Ok(());
+            };
+            (permit, guard)
         } else {
-            Arc::clone(&live.send_lock).lock_owned().await
+            let permit = match live.send_permits.try_acquire() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    // A numbered event must not be dropped. Allow a brief burst
+                    // to drain before assigning its number, bounding both the
+                    // number of waiters and the age of accumulated input.
+                    let overflow = |detail| {
+                        self.trace.input_send_failed(&live, detail);
+                        live.session.close();
+                        "input queue full; session stopped".to_string()
+                    };
+                    let _waiting = live.input_waiters.try_acquire()
+                        .map_err(|_| overflow("queue_waiters_full"))?;
+                    tokio::time::timeout(Duration::from_millis(500), live.send_permits.acquire())
+                        .await
+                        .map_err(|_| overflow("queue_wait_timeout"))?
+                        .map_err(|_| overflow("queue_closed"))?
+                }
+            };
+            (permit, Arc::clone(&live.send_lock).lock_owned().await)
         };
         if !live.alive.load(Ordering::SeqCst) || !live.session.is_open().await {
             return Err("会话已结束，输入已停止".into());
@@ -2105,6 +2129,7 @@ impl RemoteRuntime {
         // From this point on, cancelling a UI or bridge request must not abandon
         // its input number or unlock the stream halfway through transmission.
         let sender = Arc::clone(&live);
+        let trace = self.trace.clone();
         tokio::spawn(async move {
             let _guard = send_guard;
             let mut bytes = b"FSI1".to_vec();
@@ -2112,12 +2137,22 @@ impl RemoteRuntime {
             bytes.extend_from_slice(&seq.to_be_bytes());
             bytes.extend_from_slice(&payload);
             sender.session.send(Frame { channel: Channel::Control, bytes }).await.map_err(|e| {
+                use farsail_transport::Error;
+                trace.input_send_failed(&sender, match &e {
+                    Error::Timeout => "transport_timeout",
+                    Error::Closed => "transport_closed",
+                    Error::Denied => "transport_denied",
+                    Error::Io(_) => "transport_io",
+                    Error::Frame => "invalid_frame",
+                    Error::CoordinatorUnavailable => "coordinator_unavailable",
+                });
                 sender.session.close();
                 e.to_string()
             })?;
             sender.send_sequence.store(seq, Ordering::SeqCst);
             Ok::<(), String>(())
         }).await.map_err(|e| {
+            self.trace.input_send_failed(&live, "send_task_ended");
             live.session.close();
             e.to_string()
         })?
@@ -2964,6 +2999,84 @@ mod tests {
             .unwrap();
         assert!(!alive.load(Ordering::SeqCst));
         assert_eq!(target.end_reason(), "invalid_media_ack");
+    }
+
+    #[tokio::test]
+    async fn input_burst_preserves_session_and_numbered_transitions() {
+        let (source, peer, _viewer, _host) = media_pair(179).await;
+        let directory = tempfile::tempdir().unwrap();
+        let store = farsail_client::WindowsStore::new(directory.path().into()).unwrap();
+        let client = Arc::new(NativeClient::new(Arc::new(store)).unwrap());
+        let runtime = RemoteRuntime::new(client.clone(), NativeFiles::new(client));
+        runtime.attach(source.clone(), false).await;
+        let id = source.id();
+        let live = runtime.sessions.lock().await.get(id).unwrap().clone();
+        let generation = live.input_state.lock().unwrap().generation;
+        let pos = serde_json::json!({"kind":"move","display":1,"layout":1,"x":0.2,"y":0.3});
+        let button = |down, x| serde_json::json!({
+            "kind":"button","button":"left","down":down,"display":1,"layout":1,"x":x,"y":0.3
+        });
+
+        // A hover that arrives while the existing queue is full carries no
+        // button transition. It must not end a healthy session.
+        let occupied = live.send_permits.acquire_many(32).await.unwrap();
+        runtime.input(id, Some(pos.clone()), Some(generation)).await.unwrap();
+        assert!(source.is_open_now());
+        assert_eq!(live.send_sequence.load(Ordering::SeqCst), 0);
+        // A non-coalescible press waits before obtaining a number. It is sent
+        // once when the backlog drains.
+        let down = runtime.input(id, Some(button(true, 0.1)), Some(generation));
+        tokio::pin!(down);
+        assert!(tokio::time::timeout(Duration::from_millis(15), &mut down).await.is_err());
+        assert_eq!(live.send_sequence.load(Ordering::SeqCst), 0);
+        drop(occupied);
+        down.await.unwrap();
+        let active_send = live.send_lock.lock().await;
+        runtime.input(id, Some(pos.clone()), Some(generation)).await.unwrap();
+        assert_eq!(live.send_sequence.load(Ordering::SeqCst), 1);
+        drop(active_send);
+        runtime.input(id, Some(pos.clone()), Some(generation)).await.unwrap();
+        runtime.input(id, Some(button(false, 0.2)), Some(generation)).await.unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut order = InputOrder::default();
+            let mut received = Vec::new();
+            while received.len() < 3 {
+                let frame = peer.receive().await.unwrap();
+                if frame.channel == Channel::Control && frame.bytes.starts_with(b"FSI1") {
+                    let seq = u64::from_be_bytes(frame.bytes[4..12].try_into().unwrap());
+                    for input in order.push(seq, frame.bytes[12..].to_vec()).unwrap() {
+                        received.push(serde_json::from_slice::<Value>(&input).unwrap());
+                    }
+                }
+            }
+            received
+        }).await.unwrap();
+        assert_eq!(delivered, vec![button(true, 0.1), pos.clone(), button(false, 0.2)]);
+
+        let active_send = live.send_lock.lock().await;
+        let next = runtime.input(id, Some(button(true, 0.4)), Some(generation));
+        tokio::pin!(next);
+        assert!(tokio::time::timeout(Duration::from_millis(15), &mut next).await.is_err());
+        live.input_state.lock().unwrap().update(None);
+        drop(active_send);
+        next.await.unwrap();
+        assert_eq!(live.send_sequence.load(Ordering::SeqCst), 3);
+        assert!(source.is_open_now());
+
+        // Sustained saturation cannot silently discard a release. Record only
+        // the cause of the shutdown, without serializing the input itself.
+        let (trace, events) = std::sync::mpsc::sync_channel(32);
+        *runtime.trace.0.lock().unwrap() = Some(trace);
+        let _occupied = live.send_permits.acquire_many(32).await.unwrap();
+        let result = runtime.input(id, None, None).await;
+        assert_eq!(result.unwrap_err(), "input queue full; session stopped");
+        assert!(!source.is_open_now());
+        assert_eq!(live.send_sequence.load(Ordering::SeqCst), 3);
+        let event = events.try_iter().find(|e| e["event"] == "input_send_failed").unwrap();
+        assert_eq!(event["detail"], "queue_wait_timeout");
+        assert!(event.as_object().unwrap().keys().all(|key| matches!(
+            key.as_str(), "at_ms" | "event" | "session" | "connection" | "host" | "detail"
+        )));
     }
 
     #[tokio::test]
